@@ -1,0 +1,13 @@
+{
+  "name": "bgm-jukebox-addon",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "BGMジュークボックスアドオン（Part 1）とアドオン生成ツール（Part 2）",
+  "scripts": {
+    "build": "node tools/build_catalog.cjs",
+    "validate": "node tools/validate.cjs",
+    "test": "node tools/harness/test.mjs",
+    "check": "node tools/build_catalog.cjs && node tools/validate.cjs && node tools/harness/test.mjs"
+  }
+}

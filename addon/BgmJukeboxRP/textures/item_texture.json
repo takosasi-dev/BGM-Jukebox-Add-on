@@ -1,0 +1,9 @@
+{
+  "resource_pack_name": "BgmJukeboxRP",
+  "texture_name": "atlas.items",
+  "texture_data": {
+    "bgmjb_remote": {
+      "textures": "textures/items/bgmjb_remote"
+    }
+  }
+}

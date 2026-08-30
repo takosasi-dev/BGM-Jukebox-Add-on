@@ -1,0 +1,7 @@
+# Tkinter と sqlite3 は標準ライブラリ。音声変換は同梱の ffmpeg を subprocess で呼ぶ。
+
+# 曲のドラッグ&ドロップに使う。無くてもツールは動く（複数選択での追加は使える）。
+tkinterdnd2>=0.4
+
+# .exe をビルドするときだけ必要
+pyinstaller>=6.0

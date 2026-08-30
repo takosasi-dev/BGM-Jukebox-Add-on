@@ -1,0 +1,2 @@
+# tools/generate_textures.py にだけ必要
+Pillow>=10.0

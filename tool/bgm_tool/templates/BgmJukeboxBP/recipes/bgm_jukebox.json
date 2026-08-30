@@ -1,0 +1,27 @@
+{
+  "format_version": "1.20.10",
+  "minecraft:recipe_shaped": {
+    "description": {
+      "identifier": "bgmjb:bgm_jukebox"
+    },
+    "tags": ["crafting_table"],
+    "pattern": ["PPP", "PJP", "PPP"],
+    "key": {
+      "P": {
+        "tag": "minecraft:planks"
+      },
+      "J": {
+        "item": "minecraft:jukebox"
+      }
+    },
+    "unlock": [
+      {
+        "item": "minecraft:jukebox"
+      }
+    ],
+    "result": {
+      "item": "bgmjb:bgm_jukebox",
+      "count": 1
+    }
+  }
+}

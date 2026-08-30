@@ -1,0 +1,4 @@
+pack.name=BGM Jukebox RP v1.0.0
+pack.description=Model, texture and audio for the BGM Jukebox block.
+tile.bgmjb:bgm_jukebox.name=BGM Jukebox
+item.bgmjb:bgm_remote.name=BGM Remote

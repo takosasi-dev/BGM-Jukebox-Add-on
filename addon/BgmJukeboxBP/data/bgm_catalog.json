@@ -1,0 +1,91 @@
+{
+  "_comment": [
+    "曲データの正本。ここを編集したら必ず `node tools/build_catalog.cjs` を実行して",
+    "scripts/data/catalog_data.js を再生成すること（Bedrock のスクリプトは実行時に",
+    "ファイルを読めないため、スクリプトが読むのは生成された .js のほう）。",
+    "生成ツール（tool/）で作った .mcaddon では、この2ファイルはツールが直接書き出す。",
+    "",
+    "known_external_sound_events は sound_definitions.json に含まれないが確実に存在する",
+    "サウンドイベント（バニラのレコード等）のホワイトリスト。未定義参照の検出（7-2）を",
+    "殺さずに、音声ファイル無しの動作確認を可能にするためのもの。"
+  ],
+  "known_external_sound_events": [
+    "record.cat",
+    "record.mellohi",
+    "record.stal",
+    "record.chirp",
+    "record.13",
+    "record.far",
+    "record.wait"
+  ],
+  "categories": [
+    {
+      "id": "sample_records",
+      "display_name": "サンプル: レコード",
+      "songs": [
+        {
+          "id": "sample_cat",
+          "display_name": "Cat",
+          "sound_event": "record.cat",
+          "duration_seconds": 185,
+          "loop": true,
+          "volume": 1.0
+        },
+        {
+          "id": "sample_mellohi",
+          "display_name": "Mellohi",
+          "sound_event": "record.mellohi",
+          "duration_seconds": 96,
+          "loop": false,
+          "volume": 1.0
+        },
+        {
+          "id": "sample_stal",
+          "display_name": "Stal",
+          "sound_event": "record.stal",
+          "duration_seconds": 150,
+          "loop": false,
+          "volume": 0.8
+        },
+        {
+          "id": "sample_chirp",
+          "display_name": "Chirp",
+          "sound_event": "record.chirp",
+          "duration_seconds": 185,
+          "loop": false,
+          "volume": 1.0
+        }
+      ]
+    },
+    {
+      "id": "sample_calm",
+      "display_name": "サンプル: 静かな曲",
+      "songs": [
+        {
+          "id": "sample_13",
+          "display_name": "13",
+          "sound_event": "record.13",
+          "duration_seconds": 178,
+          "loop": true,
+          "volume": 0.7
+        },
+        {
+          "id": "sample_far",
+          "display_name": "Far",
+          "sound_event": "record.far",
+          "duration_seconds": 174,
+          "loop": false,
+          "volume": 1.0
+        },
+        {
+          "id": "sample_wait",
+          "display_name": "Wait",
+          "sound_event": "record.wait",
+          "duration_seconds": 238,
+          "loop": false,
+          "volume": 1.0
+        }
+      ]
+    }
+  ]
+}

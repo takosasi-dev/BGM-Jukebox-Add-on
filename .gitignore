@@ -1,0 +1,26 @@
+# --- Python ---
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+.venv/
+venv/
+
+# --- ビルド成果物(ソースからいつでも再生成できるので含めない) ---
+tool/build/
+tool/dist/
+dist/
+
+# --- 同梱ffmpeg(バイナリ・LGPL共有ビルド。README参照のうえ自分で配置する) ---
+tool/vendor/ffmpeg/*
+!tool/vendor/ffmpeg/.gitkeep
+
+# --- 実際に生成したBGMパック・個人の音声素材(著作物を含みうるため公開しない) ---
+BGMパック/
+tool/projects/
+
+# --- OS/エディタ ---
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
