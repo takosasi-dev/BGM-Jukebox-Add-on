@@ -19,6 +19,15 @@ tool/vendor/ffmpeg/*
 BGMパック/
 tool/projects/
 
+# --- Android版(android/) ---
+android/local.properties
+android/**/build/
+android/.gradle/
+android/.kotlin/
+android/**/.cxx/
+*.apk
+*.aab
+
 # --- OS/エディタ ---
 .DS_Store
 Thumbs.db

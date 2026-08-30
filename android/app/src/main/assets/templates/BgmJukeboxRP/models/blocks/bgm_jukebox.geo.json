@@ -1,0 +1,48 @@
+{
+  "format_version": "1.12.0",
+  "minecraft:geometry": [
+    {
+      "description": {
+        "identifier": "geometry.bgmjb_bgm_jukebox",
+        "texture_width": 64,
+        "texture_height": 64,
+        "visible_bounds_width": 2,
+        "visible_bounds_height": 2,
+        "visible_bounds_offset": [0, 1, 0]
+      },
+      "bones": [
+        {
+          "name": "cabinet",
+          "pivot": [0, 0, 0],
+          "cubes": [
+            {
+              "origin": [-8, 0, -8],
+              "size": [16, 14, 16],
+              "uv": [0, 0]
+            },
+            {
+              "origin": [-7, 14, -7],
+              "size": [14, 2, 14],
+              "uv": [0, 30]
+            },
+            {
+              "origin": [-5, 2, -8.25],
+              "size": [10, 7, 1],
+              "uv": [0, 46]
+            },
+            {
+              "origin": [-3, 10, -8.25],
+              "size": [6, 3, 1],
+              "uv": [24, 46]
+            },
+            {
+              "origin": [4, 10, -8.25],
+              "size": [2, 2, 1],
+              "uv": [40, 46]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

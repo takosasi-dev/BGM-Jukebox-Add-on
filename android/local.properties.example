@@ -1,0 +1,3 @@
+# local.properties にリネームし、自分の Android SDK のパスに書き換える。
+# (local.properties 自体は .gitignore 済みで各自の環境に固有のため commit しない)
+sdk.dir=C\:\\Users\\<you>\\AppData\\Local\\Android\\Sdk

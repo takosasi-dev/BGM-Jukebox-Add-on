@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">BGMアドオン生成ツール</string>
+    <string name="notification_channel_generation">アドオン生成</string>
+</resources>

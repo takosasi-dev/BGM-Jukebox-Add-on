@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Compose が実描画を担うため、起動直後の一瞬だけ使われる素の枠。
+         Material Components ライブラリを増やさないため android 標準テーマを親にする。 -->
+    <style name="Theme.BgmJukeboxTool" parent="android:Theme.Material.Light.NoActionBar" />
+</resources>

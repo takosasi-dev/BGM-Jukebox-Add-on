@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- 簡易的な音符アイコン。デザイン専用の画像素材は用意していない。 -->
+    <path
+        android:fillColor="#FFD166"
+        android:pathData="M62,24 L62,64 A12,12 0 1,1 54,53 L54,38 L40,42 L40,74 A12,12 0 1,1 32,63 L32,32 L62,24 Z" />
+</vector>

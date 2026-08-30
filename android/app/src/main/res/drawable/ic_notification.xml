@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24"
+    android:tint="#FFFFFF">
+    <!-- ステータスバー用の単色シルエット（生成処理の通知アイコン、FR-22）。 -->
+    <path
+        android:fillColor="#FF000000"
+        android:pathData="M14,4 L14,14.5 A3,3 0 1,1 12,11.7 L12,7.5 L8,8.6 L8,17.5 A3,3 0 1,1 6,14.7 L6,6.2 L14,4 Z" />
+</vector>

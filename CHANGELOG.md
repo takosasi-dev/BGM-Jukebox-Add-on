@@ -3,6 +3,14 @@
 このプロジェクトの変更点は [Keep a Changelog](https://keepachangelog.com/ja/1.0.0/) の
 書式に、バージョン番号は [Semantic Versioning](https://semver.org/lang/ja/) に従う。
 
+## [0.2.0] - 2026-08-31
+
+### Added
+
+- **Android版のアドオン生成ツール(Part 3)を同一リポジトリへ統合**(`android/`)。
+  Kotlin / Jetpack Compose、Windows版とのコード共有はないが生成物は完全互換
+  (ラウドネス正規化目標・命名規則等)。Release にビルド済み APK(デバッグビルド)を添付
+
 ## [0.1.0] - 2026-08-31
 
 初回公開。
@@ -22,6 +30,5 @@
   - イコライザ・エフェクト(残響・歪み・コーラス・フランジャー・フェイザー・トレモロ・ビブラート・
     アンプモデル・ブースター等)とペダルボード式の繋ぎ替え
   - タグ付け・全体を見渡す分析画面・変更履歴・差分再生成・容量見積り
-- Android 向けの生成ツール(別リポジトリ、コード共有なし)も開発中
-
+[0.2.0]: https://github.com/takosasi-dev/BGM-Jukebox-Add-on/releases/tag/v0.2.0
 [0.1.0]: https://github.com/takosasi-dev/BGM-Jukebox-Add-on/releases/tag/v0.1.0

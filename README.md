@@ -1,13 +1,14 @@
 # BGMジュークボックスアドオン
 
 Minecraft 統合版の BGM ジュークボックスアドオン（Part 1）と、それを生成する
-Windows 向け .exe ツール（Part 2）を 1 つのリポジトリにまとめたもの。
+生成ツール（Part 2: Windows / Part 3: Android）を 1 つのリポジトリにまとめたもの。
 好きな音楽ファイルを取り込むだけで、ワールド内で流せる BGM ジュークボックス
-アドオンを自動生成できる。
+アドオンを自動生成できる。生成ツールはどちらも同じ形式の `.mcaddon` を作る
+（コード共有はないが生成物は完全互換）。
 
 **すぐ使いたい場合は [Releases](https://github.com/takosasi-dev/BGM-Jukebox-Add-on/releases)
-からビルド済みの生成ツール(.exe)をダウンロードする**（ソースのビルドは不要）。
-ライセンスは [MIT](LICENSE)。
+からビルド済みの生成ツール（Windows: .exe / Android: .apk）をダウンロードする**
+（ソースのビルドは不要）。ライセンスは [MIT](LICENSE)。
 
 - 名前空間 `bgmjb:` / BP = `BgmJukeboxBP` / RP = `BgmJukeboxRP`
 - ブロック 1 種 `bgmjb:bgm_jukebox`
@@ -79,9 +80,20 @@ tool/                      Part 2: アドオン生成ツール（Python + Tkinte
   vendor/ffmpeg/           同梱する ffmpeg / ffprobe と DLL 一式
   dist/                    ビルド成果物
 
+android/                   Part 3: アドオン生成ツール（Kotlin / Jetpack Compose、Android版）
+  core/                    Android依存ゼロの純Kotlin(JVM)モジュール（スラッグ生成・上限チェック等）
+  app/                     Compose UI・Room・SAF・ExoPlayer・ネイティブVorbisエンコーダ
+  app/src/main/assets/templates/  addon/ から同期した固定テンプレート（生成物）
+  README.md                Android版のビルド方法・構成（詳細はこちら）
+
 node_modules/@minecraft/   ゲーム外テスト用のスタブ（実体は tools/harness/stubs）
 dist/                      pack.ps1 の出力先
 ```
+
+Part 2（Windows）と Part 3（Android）はコード共有が無い別実装だが、
+生成する `.mcaddon` の内部構造・命名規則・ラウドネス正規化値は完全互換。
+どちらも `addon/` を正本として固定テンプレートを持つ（Part 2 は
+`tool/sync_templates.py` で自動同期、Part 3 は現状手動コピー）。
 
 ---
 
@@ -1399,6 +1411,14 @@ python tool/sync_templates.py
 テクスチャは `addon/` が正本で、`tool/bgm_tool/templates/` はそこからの写し。
 `min_engine_version` や `@minecraft/server` の版はテンプレートの manifest を
 そのまま使うので、`addon/` を直せばツールの出力にも自動で追従する。
+
+---
+
+## 3.5 Part 3: Android版アドオン生成ツール
+
+Windows版と同じ役割を Android 向けに作り直したもの（Kotlin / Jetpack Compose）。
+コード共有はないが、生成する `.mcaddon` は Windows版・`addon/` と完全互換。
+ビルド方法・モジュール構成の詳細は [`android/README.md`](android/README.md) を参照。
 
 ---
 
