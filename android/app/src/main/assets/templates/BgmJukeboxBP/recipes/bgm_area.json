@@ -1,0 +1,30 @@
+{
+  "format_version": "1.20.10",
+  "minecraft:recipe_shaped": {
+    "description": {
+      "identifier": "bgmjb:bgm_area"
+    },
+    "tags": ["crafting_table"],
+    "pattern": [" R ", " S ", " P "],
+    "key": {
+      "R": {
+        "item": "minecraft:redstone"
+      },
+      "S": {
+        "item": "minecraft:stick"
+      },
+      "P": {
+        "tag": "minecraft:planks"
+      }
+    },
+    "unlock": [
+      {
+        "item": "minecraft:redstone"
+      }
+    ],
+    "result": {
+      "item": "bgmjb:bgm_area",
+      "count": 2
+    }
+  }
+}

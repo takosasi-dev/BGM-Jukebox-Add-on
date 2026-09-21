@@ -109,6 +109,9 @@ export function castVote(dimensionId, location, player, song, randomFn = Math.ra
 /** 投票の途中で締め切る（ブロックが壊された等）。締めていた投票の中身は捨てる。 */
 export function cancelVote(dimensionId, location) {
   const key = blockKey(dimensionId, location);
+  // 台が消えたのにスキップ票だけ残ると、同じ場所に置き直した台が
+  // 前の票を引き継いでいきなり飛ぶ。戻り値は従来どおり「曲選びの投票があったか」。
+  skipVotes.delete(key);
   const round = rounds.get(key);
   if (!round) return false;
   if (round.timer !== undefined) system.clearRun(round.timer);
@@ -119,6 +122,45 @@ export function cancelVote(dimensionId, location) {
 /** プレイヤーが抜けたときの後始末。投票に残ったままにしない（結果に亡くなった人の1票が残るのは筋が悪い）。 */
 export function onVoterLeft(playerId) {
   for (const round of rounds.values()) round.votes.delete(playerId);
+  for (const entry of skipVotes.values()) entry.voters.delete(playerId);
+}
+
+// --- スキップ投票 ---------------------------------------------------------------
+//
+// 「⏭ 次の曲へ」を押した人を数えるだけの、曲選びの投票とは**別の帳簿**。
+// 同じ `rounds` に相乗りさせると寿命が噛み合わない（曲選びには締め切りタイマーが
+// あるが、スキップ票に締め切りは無い。人が集まるまで残す）。
+
+/** key -> { songId, voters: Set(playerId) } */
+const skipVotes = new Map();
+
+/**
+ * スキップに1票入れる。同じ人が二度押しても1票（Set なので）。
+ *
+ * **曲が変わったら数え直す。** 前の曲で集まりかけていた票を持ち越すと、
+ * 次の曲が鳴り始めた瞬間に残り1票で飛ぶ（誰も頼んでいないのに曲が飛ぶ）。
+ *
+ * @returns {{have:number, need:number, passed:boolean}}
+ */
+export function castSkipVote(dimensionId, location, player, songId, listeners) {
+  const key = blockKey(dimensionId, location);
+  let entry = skipVotes.get(key);
+  if (!entry || entry.songId !== songId) {
+    entry = { songId, voters: new Set() };
+    skipVotes.set(key, entry);
+  }
+  entry.voters.add(player.id);
+
+  // `|| 0` は「聞いている人数が数えられなかった」ときの受け皿。
+  // NaN のまま Math.max に渡すと need が NaN になり、何票入れても永久に通らない。
+  const need = Math.max(1, Math.ceil((listeners || 0) / 2));
+  const have = entry.voters.size;
+  return { have, need, passed: have >= need };
+}
+
+/** スキップ票を捨てる（実際にスキップした・台が壊れた等）。 */
+export function clearSkipVotes(dimensionId, location) {
+  return skipVotes.delete(blockKey(dimensionId, location));
 }
 
 /** テスト用。 */
@@ -127,4 +169,5 @@ export function resetVotingState() {
     if (round.timer !== undefined) system.clearRun(round.timer);
   }
   rounds.clear();
+  skipVotes.clear();
 }

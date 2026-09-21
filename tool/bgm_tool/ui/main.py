@@ -35,6 +35,7 @@ from ..models import Addon
 from . import (
     album_preview,
     dashboard,
+    folder_scan_dialog,
     history_dialog,
     preferences_dialog,
     song_dialog,
@@ -333,6 +334,7 @@ class MainWindow(ttk.Frame):
         for index, (label, command, width) in enumerate(
             (
                 ("曲を追加", self._add_songs, 9),
+                ("フォルダから選んで追加", self._add_from_folder_checklist, 20),
                 ("編集", self._edit_song, 7),
                 ("波形編集", self._edit_waveform, 9),
                 ("音量を測る", self._measure_loudness, 11),
@@ -916,6 +918,33 @@ class MainWindow(ttk.Frame):
                 queue_.put(("bulk_done", (len(added), warnings)))
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _add_from_folder_checklist(self) -> None:
+        """フォルダの中の音源を一覧して、追加済みかどうかを見ながらチェックリストで選ぶ。
+
+        **`_add_folder` と違い、カテゴリ分けはしない**（今選んでいる 1 カテゴリへ足す）。
+        素材フォルダに曲を継ぎ足していったとき、増えた分だけ拾いたいのに使う。
+        """
+        if self._busy or not self._ready_to_add():
+            return
+        self.addon = self.db.load_addon(self.addon.id)
+        app_settings = settings_module.load()
+        chosen = filedialog.askdirectory(
+            parent=self,
+            title="音源フォルダを選択",
+            initialdir=app_settings.get("last_source_dir") or str(Path.home()),
+        )
+        if not chosen:
+            return
+        folder = Path(chosen)
+
+        paths_list = folder_scan_dialog.open_folder_scan(self, self.addon, folder)
+        if not paths_list:
+            return
+
+        app_settings["last_source_dir"] = str(folder)
+        settings_module.save(app_settings)
+        self._bulk_add(paths_list)
 
     def _add_folder(self) -> None:
         """フォルダを丸ごと取り込む。**サブフォルダをカテゴリにする。**

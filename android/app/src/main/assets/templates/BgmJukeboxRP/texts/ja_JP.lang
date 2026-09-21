@@ -1,4 +1,10 @@
 pack.name=BGMジュークボックス RP v1.0.0
 pack.description=BGMジュークボックスブロックの見た目と音声を収録したリソースパックです。
 tile.bgmjb:bgm_jukebox.name=BGMジュークボックス
+tile.bgmjb:bgm_speaker.name=BGMスピーカー
 item.bgmjb:bgm_remote.name=BGMリモコン
+item.bgmjb:bgm_disc.name=BGMディスク
+tile.bgmjb:bgm_area.name=BGMエリア標
+tile.bgmjb:bgm_jingle.name=BGMジングル装置
+tile.bgmjb:bgm_broadcaster.name=BGM拡声器
+entity.bgmjb:bgm_label.name=BGM曲名表示

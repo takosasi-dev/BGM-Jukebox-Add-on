@@ -1,0 +1,20 @@
+{
+  "format_version": "1.26.20",
+  "minecraft:item": {
+    "description": {
+      "identifier": "bgmjb:bgm_disc",
+      "menu_category": {
+        "category": "items"
+      }
+    },
+    "components": {
+      "minecraft:icon": "bgmjb_disc",
+      "minecraft:display_name": {
+        "value": "item.bgmjb:bgm_disc.name"
+      },
+      "minecraft:max_stack_size": 1,
+      "minecraft:hand_equipped": false,
+      "minecraft:should_despawn": true
+    }
+  }
+}

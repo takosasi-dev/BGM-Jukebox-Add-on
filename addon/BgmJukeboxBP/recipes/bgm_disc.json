@@ -1,0 +1,27 @@
+{
+  "format_version": "1.20.10",
+  "minecraft:recipe_shaped": {
+    "description": {
+      "identifier": "bgmjb:bgm_disc"
+    },
+    "tags": ["crafting_table"],
+    "pattern": [" P ", "PRP", " P "],
+    "key": {
+      "P": {
+        "item": "minecraft:paper"
+      },
+      "R": {
+        "item": "minecraft:redstone"
+      }
+    },
+    "unlock": [
+      {
+        "item": "minecraft:redstone"
+      }
+    ],
+    "result": {
+      "item": "bgmjb:bgm_disc",
+      "count": 1
+    }
+  }
+}

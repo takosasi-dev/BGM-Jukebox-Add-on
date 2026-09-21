@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from helpers import ToolTestCase
 
 from bgm_tool import bulk
@@ -55,6 +57,59 @@ class ScanFolderTest(ToolTestCase):
     def test_フォルダが無ければ理由を言って断る(self):
         with self.assertRaises(NotADirectoryError):
             bulk.scan_folder(self.tmp / "ありません")
+
+
+class ScanFolderFilesTest(ToolTestCase):
+    """`scan_folder` と違い、カテゴリ分けせずそのまま列挙する（チェックリスト画面用）。"""
+
+    def _tree(self, layout: dict):
+        root = self.tmp / "素材"
+        root.mkdir(exist_ok=True)
+        for relative, names in layout.items():
+            folder = root if relative == "." else root / relative
+            folder.mkdir(parents=True, exist_ok=True)
+            for name in names:
+                (folder / name).write_bytes(b"OggS" + b"\x00" * 64)
+        return root
+
+    def test_サブフォルダの中も拾う(self):
+        root = self._tree({".": ["a.ogg"], "戦闘": ["b.ogg"]})
+        found = bulk.scan_folder_files(root)
+        self.assertEqual(sorted(p.name for p in found), ["a.ogg", "b.ogg"])
+
+    def test_サブフォルダを含めない設定なら直下だけ(self):
+        root = self._tree({".": ["a.ogg"], "戦闘": ["b.ogg"]})
+        found = bulk.scan_folder_files(root, recursive=False)
+        self.assertEqual([p.name for p in found], ["a.ogg"])
+
+    def test_対応していない形式は拾わない(self):
+        root = self._tree({".": ["a.ogg", "readme.txt"]})
+        found = bulk.scan_folder_files(root)
+        self.assertEqual([p.name for p in found], ["a.ogg"])
+
+    def test_フォルダが無ければ理由を言って断る(self):
+        with self.assertRaises(NotADirectoryError):
+            bulk.scan_folder_files(self.tmp / "ありません")
+
+
+class ExistingSourcePathsTest(ToolTestCase):
+    """フォルダの中身と登録済みの曲を突き合わせて「追加済みか」を見るための下地。"""
+
+    def setUp(self):
+        super().setUp()
+        self.addon = self.make_addon()
+        self.category = self.db.add_category(self.addon.id, "テスト")
+
+    def test_登録済みの元ファイルが分かる(self):
+        song = self.add_song(self.addon, self.category, "曲1", "a.ogg")
+        addon = self.db.load_addon(self.addon.id)
+
+        existing = bulk.existing_source_paths(addon)
+        self.assertIn(str(Path(song.source_file_path).resolve()).lower(), existing)
+
+    def test_登録していなければ含まれない(self):
+        addon = self.db.load_addon(self.addon.id)
+        self.assertEqual(bulk.existing_source_paths(addon), set())
 
 
 class AddFolderTest(ToolTestCase):

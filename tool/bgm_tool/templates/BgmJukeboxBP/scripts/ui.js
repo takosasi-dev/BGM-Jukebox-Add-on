@@ -11,6 +11,7 @@ import {
   MODE_SOLO,
   SOLO_MODE_MUSIC,
   SOLO_MODE_PLAYSOUND,
+  JUKEBOX_RADIUS,
   MIN_RADIUS,
   MAX_RADIUS,
   RADIUS_STEP,
@@ -20,8 +21,31 @@ import {
   MAX_FAVORITES,
   VOTE_WINDOW_TICKS,
   TICKS_PER_SECOND,
+  CONDITION_KEYS,
+  CONDITION_RAIN,
+  CONDITION_DAY,
+  CONDITION_NIGHT,
+  CONDITION_COMBAT,
+  CONDITION_UNDERGROUND,
+  SOLO_CONDITION_KEYS,
+  MAX_SONG_GAP_SECONDS,
+  SONG_GAP_STEP,
+  JINGLE_MIN_RADIUS,
+  JINGLE_MAX_RADIUS,
+  DP_AREA_LINK_PREFIX,
+  DP_BROADCAST_LINK_PREFIX,
+  parseBlockKey,
 } from "./constants.js";
-import { getJukeboxLastSong, getSoloLastSong } from "./memory.js";
+import {
+  getJukeboxLastSong,
+  getSoloLastSong,
+  getSpeakerLink,
+  setSpeakerLink,
+  getBlockLink,
+  setBlockLink,
+  listLinkedTo,
+  getPlayCounts,
+} from "./memory.js";
 import {
   requestJukeboxPlay,
   playSolo,
@@ -29,8 +53,12 @@ import {
   stopJukebox,
   stopSolo,
   getActiveSongId,
+  skipJukebox,
+  listenerCountOf,
+  refreshLabel,
 } from "./playback.js";
 import {
+  clampVolume,
   getJukeboxVolume,
   setJukeboxVolume,
   getJukeboxName,
@@ -64,6 +92,35 @@ import {
   removeQueuedSong,
   getVotingEnabled,
   setVotingEnabled,
+  getSensorMode,
+  setSensorMode,
+  sensorModeLabel,
+  SENSOR_CHOICES,
+  getConditionSongs,
+  setConditionSong,
+  getSoloConditionSongs,
+  setSoloConditionSong,
+  getParticleEnabled,
+  setParticleEnabled,
+  getPlayerJukeboxVolume,
+  setPlayerJukeboxVolume,
+  getSongGapSeconds,
+  setSongGapSeconds,
+  getJukeboxOwner,
+  setJukeboxOwner,
+  canOperateJukebox,
+  getLabelEnabled,
+  setLabelEnabled,
+  getProgressEnabled,
+  setProgressEnabled,
+  getJingleSongId,
+  setJingleSongId,
+  getJingleRadius,
+  setJingleRadius,
+  getJingleTrigger,
+  setJingleTrigger,
+  jingleTriggerLabel,
+  JINGLE_TRIGGER_CHOICES,
 } from "./settings.js";
 import {
   getRemoteLink,
@@ -80,10 +137,14 @@ import {
   removeFavorite,
   resolveFavorites,
 } from "./favorites.js";
-import { castVote, voteTally } from "./voting.js";
+import { castVote, voteTally, castSkipVote, clearSkipVotes } from "./voting.js";
 
 const TITLE = "BGMジュークボックス";
 const REMOTE_TITLE = "BGMリモコン";
+const SPEAKER_TITLE = "BGMスピーカー";
+const AREA_TITLE = "BGMエリア標";
+const BROADCAST_TITLE = "BGM拡声器";
+const JINGLE_TITLE = "BGMジングル装置";
 
 /**
  * 曲の検索を出し始める曲数と、結果の上限。
@@ -164,6 +225,10 @@ async function showButtons(player, { body, buttons, title = TITLE }) {
  * **前回の曲がある場合だけ**トグルボタンを出す（曲を選ばずにお気に入りへ入れる先が無い）。
  * `queue`（`{visible, length}`）は「今まさに鳴っている」ジュークボックスでだけ出す
  * — 何も鳴っていない台に「次の曲を予約」は意味が通らない（それは「再生」と同じになる）。
+ *
+ * `playing` は「次の曲へ」を出すかどうか。鳴っていない台に「次の曲へ」は無い。
+ * `playCounted` は「よく鳴っている曲」を出すかどうか。一度も鳴っていないワールドでは
+ * 中身が空の画面しか開けないので、1 曲でも数えてから出す。
  */
 export function buildMainMenuButtons({
   jukeboxLastSong,
@@ -171,6 +236,8 @@ export function buildMainMenuButtons({
   jukeboxFavorited = false,
   soloFavorited = false,
   queue,
+  playing = false,
+  playCounted = false,
 } = {}) {
   const buttons = [
     { id: "play_jukebox", label: "ジュークボックスとして再生" },
@@ -184,15 +251,15 @@ export function buildMainMenuButtons({
       id: "again_jukebox",
       songId: jukeboxLastSong.id,
       label:
-        `▶ 前回の曲をもう一度再生: ${jukeboxLastSong.displayName}` +
+        `前回の曲をもう一度再生: ${jukeboxLastSong.displayName}` +
         (both ? " §7[ジュークボックス]" : ""),
     });
     buttons.push({
       id: "fav_jukebox",
       songId: jukeboxLastSong.id,
       label: jukeboxFavorited
-        ? `★ お気に入りから外す: ${jukeboxLastSong.displayName}`
-        : `☆ お気に入りに追加: ${jukeboxLastSong.displayName}`,
+        ? `お気に入りから外す: ${jukeboxLastSong.displayName}`
+        : `お気に入りに追加: ${jukeboxLastSong.displayName}`,
     });
   }
   if (soloLastSong) {
@@ -200,15 +267,15 @@ export function buildMainMenuButtons({
       id: "again_solo",
       songId: soloLastSong.id,
       label:
-        `▶ 前回の曲をもう一度再生: ${soloLastSong.displayName}` +
+        `前回の曲をもう一度再生: ${soloLastSong.displayName}` +
         (both ? " §7[個人BGM]" : ""),
     });
     buttons.push({
       id: "fav_solo",
       songId: soloLastSong.id,
       label: soloFavorited
-        ? `★ お気に入りから外す: ${soloLastSong.displayName}`
-        : `☆ お気に入りに追加: ${soloLastSong.displayName}`,
+        ? `お気に入りから外す: ${soloLastSong.displayName}`
+        : `お気に入りに追加: ${soloLastSong.displayName}`,
     });
   }
 
@@ -218,8 +285,14 @@ export function buildMainMenuButtons({
       label: `＋ 次に流す曲を予約 §7(${queue.length}/${MAX_QUEUE_LENGTH})`,
     });
   }
+  if (playing) {
+    buttons.push({ id: "skip", label: "次の曲へ" });
+  }
+  if (playCounted) {
+    buttons.push({ id: "playcounts", label: "よく鳴っている曲" });
+  }
 
-  buttons.push({ id: "settings", label: "⚙ 音量などの設定" });
+  buttons.push({ id: "settings", label: "音量などの設定" });
   return buttons;
 }
 
@@ -246,7 +319,7 @@ function getJukeboxBlock(dimension, location) {
 
 function announcePlaying(player, song) {
   // FR-5
-  player.onScreenDisplay.setActionBar(`▶ 再生中: ${song.displayName}`);
+  player.onScreenDisplay.setActionBar(`再生中: ${song.displayName}`);
 }
 
 /**
@@ -261,7 +334,7 @@ export function jukeboxLabel(dimensionId, location) {
 function warnMuted(player, isSolo) {
   player.sendMessage(
     `§e${isSolo ? "個人BGM" : "このジュークボックス"}の音量が 0% なので鳴らしません。` +
-      "§7⚙ から音量を上げてください。"
+      "§7設定から音量を上げてください。"
   );
 }
 
@@ -347,6 +420,8 @@ export async function openMainMenu(player, block, catalog) {
     queue: isPlaying
       ? { visible: true, length: getQueueSongIds(dimension.id, location).length }
       : undefined,
+    playing: isPlaying,
+    playCounted: hasPlayCounts(),
   });
 
   const name = getJukeboxName(dimension.id, location);
@@ -381,6 +456,13 @@ export async function openMainMenu(player, block, catalog) {
     case "queue":
       await openQueuePicker(player, dimension, location, catalog, openRoot);
       return;
+    case "skip":
+      // 結果は必ずチャットへ出す（黙って閉じると押せたのかどうか分からない）。
+      handleSkip(player, dimension, location, catalog);
+      return;
+    case "playcounts":
+      await openPlayCountMenu(player, catalog, openRoot);
+      return;
     case "settings":
       await openSettings(player, { dimension, location, catalog, openRoot });
       return;
@@ -397,8 +479,129 @@ function toggleFavoriteAndReport(player, songId) {
     return;
   }
   player.sendMessage(
-    result.favorited ? "§a★ お気に入りに追加しました。" : "§7☆ お気に入りから外しました。"
+    result.favorited ? "§aお気に入りに追加しました。" : "§7お気に入りから外しました。"
   );
+}
+
+// --- 次の曲へ --------------------------------------------------------------
+
+/**
+ * 1 曲飛ばす。**投票が有効な台では過半数が押すまで飛ばさない。**
+ *
+ * 曲選びの投票（`castVote`）とは別の帳簿を使う。あちらは「何を鳴らすか」を
+ * 締め切り付きで決めるもので、こちらは「今の曲をやめるか」を締め切り無しで数える。
+ *
+ * **どの道を通っても必ずチャットに結果を出す。** 押しても何も起きないように見える
+ * のが一番困る（票が入ったのか、次が無かったのか、台が止まっていたのかが分からない）。
+ */
+function handleSkip(player, dimension, location, catalog) {
+  const songId = getActiveSongId(dimension.id, location);
+  if (!songId) {
+    player.sendMessage("§7この台は今なにも鳴っていません。");
+    return;
+  }
+
+  if (getVotingEnabled(dimension.id, location)) {
+    const vote = castSkipVote(
+      dimension.id,
+      location,
+      player,
+      songId,
+      listenerCountOf(dimension.id, location)
+    );
+    if (!vote.passed) {
+      player.sendMessage(
+        `§a「次の曲へ」に 1 票入れました（${vote.have}/${vote.need} 人）。\n` +
+          `§7あと ${Math.max(0, vote.need - vote.have)} 人で次の曲へ進みます。`
+      );
+      return;
+    }
+    const result = skipJukebox(dimension, location);
+    // 実際に飛ばせたときだけ票を捨てる（飛ばせていないのに捨てると数え直しになる）。
+    if (result.skipped) clearSkipVotes(dimension.id, location);
+    reportSkip(player, result, catalog, true);
+    return;
+  }
+
+  reportSkip(player, skipJukebox(dimension, location), catalog, false);
+}
+
+function reportSkip(player, result, catalog, byVote) {
+  if (!result.skipped) {
+    player.sendMessage("§7この台は今なにも鳴っていません。");
+    return;
+  }
+  const prefix = byVote ? "§a投票が通りました。" : "";
+  if (result.stopped) {
+    // 「次が無い」を黙って止めると壊れて見える。どうすれば進むのかまで出す。
+    player.sendMessage(
+      `${prefix}§7次の曲がありません。再生を止めました。\n` +
+        "§7設定の「連続再生」を設定するか、プレイリスト・予約に曲を入れておくと、" +
+        "次の曲へ進めるようになります。"
+    );
+    return;
+  }
+  const song = catalog ? catalog.songsById.get(result.songId) : undefined;
+  const name = song ? song.displayName : result.songId;
+  player.sendMessage(
+    `${prefix}§a次の曲へ進みました: 「${name}」` +
+      (result.gap ? `\n§7${result.gap} 秒の間を空けてから鳴ります。` : "")
+  );
+}
+
+// --- よく鳴っている曲 --------------------------------------------------------
+
+/** 「よく鳴っている曲」に出す件数。 */
+const PLAY_COUNT_TOP = 10;
+
+/** 1 曲でも数えているか。数えていないうちはメインメニューに入口を出さない。 */
+function hasPlayCounts() {
+  try {
+    return getPlayCounts().size > 0;
+  } catch (err) {
+    return false;
+  }
+}
+
+/**
+ * 再生回数の一覧。多い順に 10 件と、一度も鳴っていない曲の数。
+ *
+ * **並べるだけで、ここから再生はさせない。** 「よく鳴っている曲」は今の台とは
+ * 無関係にワールド全体を数えたもので、どの台・どのモードで鳴らすのかがこの画面では
+ * 決まらない（再生したいならメインメニューの選曲を通る）。
+ */
+export async function openPlayCountMenu(player, catalog, openRoot) {
+  const counts = getPlayCounts();
+  const ranked = [...counts.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, PLAY_COUNT_TOP)
+    .map(([songId, count], index) => {
+      const song = catalog ? catalog.songsById.get(songId) : undefined;
+      // 消えた曲も数は残る。「今のパックには無い」と分かる形で出す。
+      const name = song ? song.displayName : `${songId} §7(この曲は見つかりません)`;
+      return `§f${index + 1}. ${name} §7— ${count} 回`;
+    });
+
+  let never = 0;
+  if (catalog) {
+    for (const category of catalog.categories) {
+      for (const song of category.songs) {
+        if (!counts.has(song.id)) never += 1;
+      }
+    }
+  }
+
+  const body =
+    (ranked.length === 0
+      ? "まだ 1 曲も鳴っていません。"
+      : `よく鳴っている曲（多い順）\n${ranked.join("\n")}`) +
+    (never > 0 ? `\n\n§7一度も鳴っていない曲が ${never} 曲あります。` : "");
+
+  const chosen = await showButtons(player, {
+    body,
+    buttons: [{ id: "back", label: "戻る" }],
+  });
+  if (chosen && chosen.id === "back" && openRoot) await openRoot();
 }
 
 /**
@@ -422,7 +625,7 @@ export async function openQueuePicker(player, dimension, location, catalog, open
     category,
     label: `${category.displayName} §7(${category.songs.length})`,
   }));
-  buttons.push({ id: "back", label: "← 戻る" });
+  buttons.push({ id: "back", label: "戻る" });
 
   const chosenCategory = await showButtons(player, {
     body: "予約する曲のカテゴリを選んでください。",
@@ -436,7 +639,7 @@ export async function openQueuePicker(player, dimension, location, catalog, open
 
   const category = chosenCategory.category;
   const songButtons = category.songs.map((song) => ({ id: "song", song, label: song.displayName }));
-  songButtons.push({ id: "back", label: "← 戻る" });
+  songButtons.push({ id: "back", label: "戻る" });
 
   const chosenSong = await showButtons(player, {
     body: `${category.displayName}: 予約する曲を選んでください。`,
@@ -479,23 +682,27 @@ export function buildRemoteMenuButtons({
   jukeboxFavorited = false,
   soloFavorited = false,
   queue,
+  locked = false,
 }) {
   const buttons = [];
-  if (link) {
+  // **ロックされた台の行は出さない。** ブロックを右クリックする経路だけ塞いでも、
+  // 登録済みのリモコンから触れてしまってはロックの意味が無い。
+  // 「リンクを解除」は残す（自分のリモコンを自由にできなくなるのは筋が違う）。
+  if (link && !locked) {
     buttons.push({ id: "play_jukebox", label: "ジュークボックスで再生" });
     buttons.push({ id: "stop_jukebox", label: "ジュークボックスを停止" });
     if (jukeboxLastSong) {
       buttons.push({
         id: "again_jukebox",
         songId: jukeboxLastSong.id,
-        label: `▶ 前回の曲: ${jukeboxLastSong.displayName} §7[ジュークボックス]`,
+        label: `前回の曲: ${jukeboxLastSong.displayName} §7[ジュークボックス]`,
       });
       buttons.push({
         id: "fav_jukebox",
         songId: jukeboxLastSong.id,
         label: jukeboxFavorited
-          ? `★ お気に入りから外す: ${jukeboxLastSong.displayName}`
-          : `☆ お気に入りに追加: ${jukeboxLastSong.displayName}`,
+          ? `お気に入りから外す: ${jukeboxLastSong.displayName}`
+          : `お気に入りに追加: ${jukeboxLastSong.displayName}`,
       });
     }
     if (queue && queue.visible) {
@@ -506,7 +713,7 @@ export function buildRemoteMenuButtons({
     }
     // 2 台以上登録しているときだけ選び直す入口を出す。
     if (linkCount > 1) {
-      buttons.push({ id: "switch", label: `⇄ 操作する台を選ぶ （${linkCount} 台）` });
+      buttons.push({ id: "switch", label: `操作する台を選ぶ （${linkCount} 台）` });
     }
   }
   buttons.push({ id: "play_solo", label: "個人BGMを再生" });
@@ -515,17 +722,17 @@ export function buildRemoteMenuButtons({
     buttons.push({
       id: "again_solo",
       songId: soloLastSong.id,
-      label: `▶ 前回の曲: ${soloLastSong.displayName} §7[個人BGM]`,
+      label: `前回の曲: ${soloLastSong.displayName} §7[個人BGM]`,
     });
     buttons.push({
       id: "fav_solo",
       songId: soloLastSong.id,
       label: soloFavorited
-        ? `★ お気に入りから外す: ${soloLastSong.displayName}`
-        : `☆ お気に入りに追加: ${soloLastSong.displayName}`,
+        ? `お気に入りから外す: ${soloLastSong.displayName}`
+        : `お気に入りに追加: ${soloLastSong.displayName}`,
     });
   }
-  buttons.push({ id: "settings", label: "⚙ 音量などの設定" });
+  buttons.push({ id: "settings", label: "音量などの設定" });
   if (link) {
     buttons.push({
       id: "unlink",
@@ -587,8 +794,10 @@ export async function openRemoteMenu(player, catalog) {
   const soloLastSong = resolveSong(catalog, getSoloLastSong(player));
   const linkedActive =
     link && Boolean(getActiveSongId(link.dimensionId, link.location));
+  const locked = Boolean(link) && !canOperateJukebox(link.dimensionId, link.location, player);
   const buttons = buildRemoteMenuButtons({
     link,
+    locked,
     jukeboxLastSong,
     soloLastSong,
     linkCount: links.length,
@@ -607,6 +816,11 @@ export async function openRemoteMenu(player, catalog) {
     body = named
       ? `リンク先: §f${label}\n§7${formatLinkLabel(link.dimensionId, link.location)}`
       : `リンク先: §f${label}`;
+    if (locked) {
+      // 黙って行が消えると、壊れたのかロックなのかが区別できない。
+      const owner = getJukeboxOwner(link.dimensionId, link.location);
+      body += `\n§cこの台は §f${owner ? owner.name : "他の人"}§c がロックしています。`;
+    }
     // 登録した後で名前が変わっていたら、リモコンのロアも今の呼び名に直す。
     refreshRemoteLoreLabel(player, label);
   } else {
@@ -676,10 +890,12 @@ export async function openRemoteMenu(player, catalog) {
       player.sendMessage("§7個人BGMを停止しました。");
       return;
     case "settings": {
-      const target = link ? resolveLinkedJukebox(link) : undefined;
+      // ロックされた台は「未登録のリモコン」と同じ扱いにする。台に紐づく行が
+      // 出なくなるだけで、自分の設定（個人BGMの音量など）はそのまま触れる。
+      const target = link && !locked ? resolveLinkedJukebox(link) : undefined;
       await openSettings(player, {
         dimension: target ? target.dimension : undefined,
-        location: link ? link.location : undefined,
+        location: target ? link.location : undefined,
         catalog,
         openRoot,
       });
@@ -711,10 +927,10 @@ async function openLinkPicker(player, catalog, links) {
     id: "link",
     key: entry.key,
     label:
-      `${index === 0 ? "§a▶ " : ""}${jukeboxLabel(entry.dimensionId, entry.location)}` +
+      `${index === 0 ? "§a> " : ""}${jukeboxLabel(entry.dimensionId, entry.location)}` +
       `\n§7${formatLinkLabel(entry.dimensionId, entry.location)}`,
   }));
-  buttons.push({ id: "back", label: "← 戻る" });
+  buttons.push({ id: "back", label: "戻る" });
 
   const chosen = await showButtons(player, {
     title: REMOTE_TITLE,
@@ -820,8 +1036,61 @@ async function askRadius(player, current) {
     value,
     label: `${value} ブロック${value === current ? "  §7(現在)" : ""}`,
   }));
-  choices.push({ id: "back", label: "← 戻る" });
+  choices.push({ id: "back", label: "戻る" });
   const picked = await showButtons(player, { body: description, buttons: choices });
+  return picked && picked.id === "radius" ? picked.value : undefined;
+}
+
+/** スライダーが使えない環境向けの「曲間の間」の代表値（秒）。 */
+export const SONG_GAP_CHOICES = [0, 1, 2, 3, 5, 10, MAX_SONG_GAP_SECONDS];
+
+/** 曲と曲のあいだ（秒）。スライダーが駄目なら代表値のボタン選択に落とす。 */
+async function askSongGap(player, current) {
+  const description =
+    "曲と曲のあいだに空ける時間\n" +
+    "§70 秒だと切れ目なく次の曲へ移ります。流しっぱなしにすると曲が詰まって聞こえるときに。";
+  const viaSlider = await askNumberWithSlider(
+    player,
+    "BGMジュークボックス: 曲間の間",
+    `${description}\n間 (秒)`,
+    { min: 0, max: MAX_SONG_GAP_SECONDS, step: SONG_GAP_STEP, value: current }
+  );
+  if (viaSlider.supported) return viaSlider.value;
+
+  const choices = SONG_GAP_CHOICES.map((value) => ({
+    id: "gap",
+    value,
+    label: `${value} 秒${value === current ? "  §7(現在)" : ""}`,
+  }));
+  choices.push({ id: "back", label: "戻る" });
+  const picked = await showButtons(player, { body: description, buttons: choices });
+  return picked && picked.id === "gap" ? picked.value : undefined;
+}
+
+/** ジングル装置の鳴る範囲（ブロック）。作法は `askRadius` と同じ。 */
+async function askJingleRadius(player, current) {
+  const description =
+    "このジングル装置が聞こえる範囲\n" +
+    "§7「人が入ったら」で発火する範囲でもあります（鳴る範囲と揃えています）。";
+  const viaSlider = await askNumberWithSlider(
+    player,
+    `${JINGLE_TITLE}: 鳴る範囲`,
+    `${description}\n範囲 (ブロック)`,
+    { min: JINGLE_MIN_RADIUS, max: JINGLE_MAX_RADIUS, step: 1, value: current }
+  );
+  if (viaSlider.supported) return viaSlider.value;
+
+  const choices = [1, 2, 4, 8, 16, JINGLE_MAX_RADIUS].map((value) => ({
+    id: "radius",
+    value,
+    label: `${value} ブロック${value === current ? "  §7(現在)" : ""}`,
+  }));
+  choices.push({ id: "back", label: "戻る" });
+  const picked = await showButtons(player, {
+    title: JINGLE_TITLE,
+    body: description,
+    buttons: choices,
+  });
   return picked && picked.id === "radius" ? picked.value : undefined;
 }
 
@@ -839,9 +1108,9 @@ async function askChoice(player, description, choices, current) {
   const buttons = choices.map((choice) => ({
     id: "choice",
     value: choice.value,
-    label: `${choice.value === current ? "§a▶ " : ""}${choice.label}`,
+    label: `${choice.value === current ? "§a> " : ""}${choice.label}`,
   }));
-  buttons.push({ id: "back", label: "← 戻る" });
+  buttons.push({ id: "back", label: "戻る" });
 
   const picked = await showButtons(player, { body: description, buttons });
   return picked && picked.id === "choice" ? picked.value : undefined;
@@ -888,7 +1157,7 @@ async function askVolumeWithButtons(player, description, current) {
     value,
     label: `${volumeLabel(value)}${Math.abs(value - current) < 1e-6 ? "  §7(現在)" : ""}`,
   }));
-  choices.push({ id: "back", label: "← 戻る" });
+  choices.push({ id: "back", label: "戻る" });
 
   const picked = await showButtons(player, { body: description, buttons: choices });
   return picked && picked.id === "volume" ? picked.value : undefined;
@@ -918,7 +1187,7 @@ export async function openPlaylistMenu(player, dimension, location, catalog, ope
   if (songs.length > 0) {
     buttons.push({ id: "clear", label: "§c全部消す" });
   }
-  buttons.push({ id: "back", label: "← 戻る" });
+  buttons.push({ id: "back", label: "戻る" });
 
   const body =
     songs.length === 0
@@ -978,10 +1247,10 @@ export async function openPlaylistMenu(player, dimension, location, catalog, ope
   const action = await showButtons(player, {
     body: `「${song.displayName}」（${index + 1} 番目）`,
     buttons: [
-      { id: "up", label: "↑ 上へ" },
-      { id: "down", label: "↓ 下へ" },
+      { id: "up", label: "上へ" },
+      { id: "down", label: "下へ" },
       { id: "remove", label: "§c取り外す" },
-      { id: "back", label: "← 戻る" },
+      { id: "back", label: "戻る" },
     ],
   });
   if (!action || action.id === "back") {
@@ -1026,7 +1295,7 @@ async function openQueueMenu(player, dimension, location, catalog, openRoot) {
   if (songs.length > 0) {
     buttons.push({ id: "clear", label: "§c全部消す" });
   }
-  buttons.push({ id: "back", label: "← 戻る" });
+  buttons.push({ id: "back", label: "戻る" });
 
   const body =
     songs.length === 0
@@ -1072,7 +1341,7 @@ async function pickSongForPlaylist(player, catalog, openRoot) {
         index,
         label: `${category.displayName} §7(${category.songs.length})`,
       })),
-      { id: "back", label: "← 戻る" },
+      { id: "back", label: "戻る" },
     ],
   });
   if (!chosenCategory || chosenCategory.id === "back") {
@@ -1085,11 +1354,481 @@ async function pickSongForPlaylist(player, catalog, openRoot) {
     body: `${category.displayName} から選んでください。`,
     buttons: [
       ...category.songs.map((song, index) => ({ id: "song", index, label: song.displayName })),
-      { id: "back", label: "← 戻る" },
+      { id: "back", label: "戻る" },
     ],
   });
   if (!chosenSong || chosenSong.id === "back") return undefined;
   return category.songs[chosenSong.index];
+}
+
+// --- 見た目（ブロック状態） ------------------------------------------------------
+//
+// 見た目だけは動的プロパティではなく**ブロック状態**に持たせている。
+// ブロックを壊せば状態も一緒に消えるので、孤立した記録の掃除がいらない
+// （`JUKEBOX_BLOCK_KEY_PREFIXES` に足す必要も無い）。
+//
+// 変える手段をクラフトではなく設定にしたのは、置いたあとに現地で変えたいため。
+// 色違いを 4 種類クラフトさせると、置き直しと設定のやり直しが要る。
+
+/** ブロック状態の名前。ブロック JSON 側の綴りと揃えること。 */
+const STYLE_STATE = "bgmjb:style";
+
+/** 添字がそのままブロック状態の値。0 が既定（今までのテクスチャ）。 */
+export const STYLE_LABELS = ["木製（既定）", "黒", "白", "真鍮"];
+
+export const STYLE_CHOICES = STYLE_LABELS.map((label, value) => ({ value, label }));
+
+/**
+ * 今の見た目。**読めなければ既定（木製）扱い。**
+ *
+ * `getState` は状態を持たない古いブロック（更新前に置いた台）では例外になる。
+ * そこで設定画面ごと開けなくなるのは割に合わないので、0 に丸めて先へ進む。
+ */
+function readStyle(block) {
+  try {
+    const value = block.permutation.getState(STYLE_STATE);
+    return typeof value === "number" && STYLE_LABELS[value] !== undefined ? value : 0;
+  } catch (err) {
+    return 0;
+  }
+}
+
+/**
+ * 見た目を変える。`setPermutation` は版差で落ちうるので必ず包む。
+ *
+ * **失敗を黙って飲み込まない。** 選んだのに何も変わらないと、押し間違えたのか
+ * 効かないのかが本人に分からない。
+ * @returns {boolean} 変えられたか
+ */
+function applyStyle(player, block, value) {
+  try {
+    block.setPermutation(block.permutation.withState(STYLE_STATE, value));
+    return true;
+  } catch (err) {
+    console.warn(`[bgmjb] 見た目を変えられません: ${err}`);
+    player.sendMessage("§c見た目を変えられませんでした。");
+    return false;
+  }
+}
+
+/** 聞こえる範囲を描く円周上の点の数。多すぎても円には見えず、負荷だけ増える。 */
+const RADIUS_PREVIEW_POINTS = 16;
+
+/**
+ * 聞こえる範囲を円で見せる。
+ *
+ * 「32 ブロック」と言われても、その場に立って何処までかは掴めない。決めた直後に
+ * 円周をなぞって目で見せる。中心は**ブロックの中心**で、操作した人の立ち位置ではない
+ * （基準がずれると、見えている円と実際に聞こえる範囲が食い違う）。
+ *
+ * `spawnParticle` は無い環境・例外を投げる環境があるので包む。ここは演出なので、
+ * 失敗しても黙って諦める（設定の変更そのものを巻き添えにしない）。
+ */
+function previewRadius(dimension, location, radius) {
+  try {
+    const x = Math.floor(location.x) + 0.5;
+    const y = Math.floor(location.y) + 1;
+    const z = Math.floor(location.z) + 0.5;
+    for (let i = 0; i < RADIUS_PREVIEW_POINTS; i++) {
+      const angle = (Math.PI * 2 * i) / RADIUS_PREVIEW_POINTS;
+      dimension.spawnParticle("minecraft:villager_happy", {
+        x: x + Math.cos(angle) * radius,
+        y,
+        z: z + Math.sin(angle) * radius,
+      });
+    }
+  } catch (err) {
+    console.warn(`[bgmjb] 範囲のプレビューを出せません: ${err}`);
+  }
+}
+
+// --- 設定画面（スイッチ・つまみ・選択）-------------------------------------------
+//
+// **以前はこれらが 1 項目 1 画面のボタンだった。** ON/OFF を 1 つ変えるのに
+// 「行を押す → OFF/ON の画面 → 押す → 戻る」で 2 タップ・画面 2 枚かかっていた。
+//
+// **設定を開いたら、最初からこの画面。** 一度はボタンの一覧を出して、その先頭に
+// 「まとめて変える」を置く形にしたが、2026-09-20 に本人から
+// **「だからトグルスイッチで切り替えられるようにしろ」**（スイッチの画像つき）。
+// 入口がボタンの一覧である限り、押した人が見るのはボタンの画面であって、
+// スイッチが 1 タップ先にあることは画面を見ても分からない。**入口を変える。**
+//
+// **名前つきの選択肢（ループ・連続再生・感知・見た目）もここに入れた。**
+// 2026-08-05 の「選択肢は全部並べて 1 タップ」はボタン一覧での話。同じ日に
+// 本人がループの画面を指して「ここにスイッチ置いてくれ」と言われたので移した。
+// 1 タップで選べること自体はドロップダウンでも変わらない。
+//
+// 説明文つきの 1 項目 1 画面は消していない（`ModalFormData` に本文が無く、
+// 長い説明が載らない）。下の「ほかの設定を開く」から行ける。
+
+const BULK_TITLE = "BGMジュークボックス: 設定";
+
+// 変更した行をまとめて出す 1 通の前置きと区切り。
+const BULK_APPLIED_PREFIX = "§a設定を変えました:\n§f";
+const BULK_APPLIED_SEP = "\n§f";
+
+/**
+ * 多択の 1 行を作る。
+ *
+ * `value` は**選択肢の番号**（`ModalFormData` が返すのも番号）。生の設定値は
+ * `choices` に同じ並びで持たせ、書き戻すときだけ引く。記録が壊れていて現在値が
+ * 見つからない場合は先頭にする — 見つからないまま出すと、触っていないのに
+ * 別の値が書き込まれる。
+ */
+function dropdownField(id, name, choices, current) {
+  const index = choices.findIndex((choice) => choice.value === current);
+  return {
+    id,
+    kind: "dropdown",
+    name,
+    label: name,
+    options: choices.map((choice) => choice.label),
+    choices: choices.map((choice) => choice.value),
+    value: index < 0 ? 0 : index,
+  };
+}
+
+/**
+ * 設定画面に並べる行。
+ *
+ * **この配列 1 本が正本。** `ModalFormData` は値を「並び順の配列」で返すので、
+ * 組み立てる側と読み取る側が別々に順番を決めていると、リモコンが未リンクで
+ * 台の行が消えた瞬間に**全部 1 つずつずれて、台の設定に自分の音量が書き込まれる**。
+ * 組み立ても読み取りも必ずここを通す。
+ *
+ * 純関数にしてあるのはそのため（フォームを開かずに並びを検査できる）。
+ */
+export function buildBulkFields(state) {
+  const {
+    hasJukebox = false,
+    volumeStep = VOLUME_STEP_PERCENT,
+    jukeboxVolume = 1,
+    radius = JUKEBOX_RADIUS,
+    songGap = 0,
+    jukeboxLoop,
+    playlist,
+    sensor,
+    style = 0,
+    soloLoop,
+    openTargets,
+    redstone = false,
+    redstoneFinish = false,
+    voting = false,
+    particles = true,
+    locked = false,
+    lockedByOther = false,
+    labelOn = false,
+    soloVolume = 1,
+    myJukeboxVolume = 1,
+    usePlaysound = true,
+    progress = false,
+  } = state || {};
+
+  const fields = [];
+  if (hasJukebox) {
+    fields.push(dropdownField("jukebox_loop", "ループ", LOOP_CHOICES, jukeboxLoop));
+    fields.push(dropdownField("playlist", "連続再生", PLAYLIST_CHOICES, playlist));
+    fields.push(dropdownField("sensor", "人が近づいたら鳴らす", SENSOR_CHOICES, sensor));
+    fields.push(dropdownField("style", "見た目", STYLE_CHOICES, style));
+    fields.push({
+      id: "jukebox_volume",
+      kind: "slider",
+      name: "この台の音量",
+      label: "この台の音量 (%)",
+      min: 0,
+      max: 100,
+      step: volumeStep,
+      value: Math.round(clampVolume(jukeboxVolume) * 100),
+    });
+    fields.push({
+      id: "radius",
+      kind: "slider",
+      name: "聞こえる範囲",
+      label: "聞こえる範囲 (ブロック)",
+      min: MIN_RADIUS,
+      max: MAX_RADIUS,
+      step: RADIUS_STEP,
+      value: radius,
+    });
+    fields.push({
+      id: "song_gap",
+      kind: "slider",
+      name: "曲間の間",
+      label: "曲間の間 (秒) — 0 なら切れ目なし",
+      min: 0,
+      max: MAX_SONG_GAP_SECONDS,
+      step: SONG_GAP_STEP,
+      value: songGap,
+    });
+    fields.push({
+      id: "redstone",
+      kind: "toggle",
+      name: "レッドストーンで操作",
+      label: "レッドストーンで操作する",
+      value: redstone,
+    });
+    fields.push({
+      id: "redstone_finish",
+      kind: "toggle",
+      name: "信号が切れる・人が離れても曲を最後まで",
+      label: "信号が切れる・人が離れても曲を最後まで鳴らす",
+      value: redstoneFinish,
+    });
+    fields.push({
+      id: "voting",
+      kind: "toggle",
+      name: "投票で次の曲を決める",
+      label: "投票で次の曲を決める",
+      value: voting,
+    });
+    fields.push({
+      id: "particles",
+      kind: "toggle",
+      name: "音符を出す",
+      label: "音符を出す",
+      value: particles,
+    });
+    // 他人がロックしている台では、このスイッチ自体を出さない
+    // （押せるのに何も起きないより、無いほうが分かる）。
+    if (!lockedByOther) {
+      fields.push({
+        id: "lock",
+        kind: "toggle",
+        name: "自分だけが操作できる",
+        label: "この台を自分だけが操作できるようにする（壊されるのは止まりません）",
+        value: locked,
+      });
+    }
+    fields.push({
+      id: "label",
+      kind: "toggle",
+      name: "曲名を表示する",
+      label: "台の上に曲名を表示する",
+      value: labelOn,
+    });
+  }
+
+  // ここから下は台に紐づかない本人の設定。リモコンが未リンクでも出す。
+  fields.push(dropdownField("solo_loop", "個人BGMのループ", LOOP_CHOICES, soloLoop));
+  fields.push({
+    id: "solo_volume",
+    kind: "slider",
+    name: "個人BGMの音量",
+    label: "個人BGMの音量 (%)",
+    min: 0,
+    max: 100,
+    step: volumeStep,
+    value: Math.round(clampVolume(soloVolume) * 100),
+  });
+  fields.push({
+    id: "my_jukebox_volume",
+    kind: "slider",
+    name: "ジュークボックスの音量（自分だけ）",
+    label: "ジュークボックスの音量・自分だけ (%)",
+    min: 0,
+    max: 100,
+    step: volumeStep,
+    value: Math.round(clampVolume(myJukeboxVolume) * 100),
+  });
+  fields.push({
+    id: "solo_mode",
+    kind: "toggle",
+    name: "個人BGMの鳴らし方",
+    label: "個人BGMを playsound で鳴らす（切ると /music）",
+    value: usePlaysound,
+  });
+  fields.push({
+    id: "progress",
+    kind: "toggle",
+    name: "再生中のバーを表示",
+    label: "再生中のバーを表示する（自分だけ）",
+    value: progress,
+  });
+
+  // 画面を移る行。**設定ではない。** `ModalFormData` には送信ボタンしか無いので、
+  // 名前の入力やプレイリストの編集といった別画面への入口はここにしか置けない。
+  // 既定は「開かない」なので、触らなければ送信して終わる。
+  if (Array.isArray(openTargets) && openTargets.length > 1) {
+    fields.push(dropdownField("open", "ほかの設定を開く", openTargets, ""));
+  }
+  return fields;
+}
+
+/**
+ * 送信された値を読む。**並びも型も合わなければ読まない。**
+ *
+ * 引数の形が版で違うと、値が返らない・数値でない形で表面化する
+ * （スライダー単体で一度踏んでいる）。ここで弾いて、呼び出し側が
+ * 従来の 1 項目 1 画面へ落とせるようにする。
+ *
+ * @returns {{ok: boolean, changed?: Array}} changed は変わった項目だけ
+ */
+export function readBulkValues(fields, values) {
+  if (!Array.isArray(values) || values.length !== fields.length) return { ok: false };
+  const changed = [];
+  for (let i = 0; i < fields.length; i++) {
+    const field = fields[i];
+    const raw = values[i];
+    if (field.kind === "slider") {
+      if (typeof raw !== "number" || !Number.isFinite(raw)) return { ok: false };
+      const next = Math.min(field.max, Math.max(field.min, Math.round(raw)));
+      if (next !== field.value) changed.push({ field, next });
+    } else if (field.kind === "dropdown") {
+      if (typeof raw !== "number" || !Number.isFinite(raw)) return { ok: false };
+      const next = Math.round(raw);
+      // 範囲外は読まない。番号がずれたまま書くと、選んでいない設定が入る。
+      if (next < 0 || next >= field.options.length) return { ok: false };
+      if (next !== field.value) changed.push({ field, next });
+    } else {
+      if (typeof raw !== "boolean") return { ok: false };
+      if (raw !== Boolean(field.value)) changed.push({ field, next: raw });
+    }
+  }
+  return { ok: true, changed };
+}
+
+/** 変わった 1 項目を実際に書く。チャットに出す 1 行を返す。 */
+function applyBulkChange(player, dimension, location, field, next) {
+  switch (field.id) {
+    case "jukebox_loop": {
+      const mode = field.choices[next];
+      setJukeboxLoopMode(dimension.id, location, mode);
+      return `${field.name}: ${loopModeLabel(mode)}`;
+    }
+    case "solo_loop": {
+      const mode = field.choices[next];
+      setSoloLoopMode(player, mode);
+      return `${field.name}: ${loopModeLabel(mode)}`;
+    }
+    case "playlist": {
+      const mode = field.choices[next];
+      setPlaylistMode(dimension.id, location, mode);
+      return `${field.name}: ${playlistModeLabel(mode)}`;
+    }
+    case "sensor": {
+      const mode = field.choices[next];
+      setSensorMode(dimension.id, location, mode);
+      return `${field.name}: ${sensorModeLabel(mode)}`;
+    }
+    case "style": {
+      // 見た目だけはブロックそのものを書き換える。選んでいる間に壊されている
+      // ことがあるので、書き込む直前に取り直す。
+      const target = getJukeboxBlock(dimension, location);
+      const value = field.choices[next];
+      if (!target || !applyStyle(player, target, value)) return undefined;
+      return `${field.name}: ${STYLE_LABELS[value]}`;
+    }
+    case "jukebox_volume":
+      setJukeboxVolume(dimension.id, location, next / 100);
+      return `${field.name}: ${next}%`;
+    case "radius": {
+      const applied = setJukeboxRadius(dimension.id, location, next);
+      // 決めた広さをその場で見せる（置いてから聴いて確かめる状態を作らない）。
+      previewRadius(dimension, location, applied);
+      return `${field.name}: ${applied} ブロック`;
+    }
+    case "song_gap":
+      setSongGapSeconds(dimension.id, location, next);
+      return `${field.name}: ${next} 秒`;
+    case "redstone":
+      setRedstoneEnabled(dimension.id, location, next);
+      return `${field.name}: ${next ? "ON" : "OFF"}`;
+    case "redstone_finish":
+      setRedstoneFinishEnabled(dimension.id, location, next);
+      return `${field.name}: ${next ? "ON" : "OFF"}`;
+    case "voting":
+      setVotingEnabled(dimension.id, location, next);
+      return `${field.name}: ${next ? "ON" : "OFF"}`;
+    case "particles":
+      setParticleEnabled(dimension.id, location, next);
+      return `${field.name}: ${next ? "ON" : "OFF"}`;
+    case "lock":
+      setJukeboxOwner(dimension.id, location, next ? player : undefined);
+      return `${field.name}: ${next ? "ON" : "OFF"}`;
+    case "label":
+      setLabelEnabled(dimension.id, location, next);
+      // 札は曲を鳴らし始めるときにしか作り直さないので、ここで出し直す。
+      refreshLabel(dimension, location);
+      return `${field.name}: ${next ? "ON" : "OFF"}`;
+    case "solo_volume":
+      setSoloVolume(player, next / 100);
+      return `${field.name}: ${next}%`;
+    case "my_jukebox_volume":
+      setPlayerJukeboxVolume(player, next / 100);
+      return `${field.name}: ${next}%`;
+    case "solo_mode":
+      setSoloMode(player, next ? SOLO_MODE_PLAYSOUND : SOLO_MODE_MUSIC);
+      return `${field.name}: ${next ? "playsound" : "/music"}`;
+    case "progress":
+      setProgressEnabled(player, next);
+      return `${field.name}: ${next ? "ON" : "OFF"}`;
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * スイッチとつまみを 1 枚で変える。
+ *
+ * 組み立て・表示・戻り値のどこかで失敗したら `supported: false` を返し、
+ * 呼び出し側が従来の 1 項目 1 画面へ落とす（「開いても何も起きない」を作らない）。
+ *
+ * @returns {{supported: boolean}}
+ */
+async function openBulkSettings(player, { dimension, location, state }) {
+  const fields = buildBulkFields(state);
+
+  let form;
+  try {
+    form = new ModalFormData().title(BULK_TITLE);
+    for (const field of fields) {
+      if (field.kind === "slider") {
+        form.slider(field.label, field.min, field.max, {
+          valueStep: field.step,
+          defaultValue: Math.min(field.max, Math.max(field.min, Math.round(field.value))),
+        });
+      } else if (field.kind === "dropdown") {
+        form.dropdown(field.label, field.options, { defaultValueIndex: field.value });
+      } else {
+        form.toggle(field.label, { defaultValue: Boolean(field.value) });
+      }
+    }
+  } catch (err) {
+    console.warn(`[bgmjb] まとめて設定を組み立てられません: ${err}`);
+    return { supported: false };
+  }
+
+  const response = await showForm(player, form);
+  if (response === FORM_FAILED) return { supported: false };
+  if (!response || response.canceled) return { supported: true };
+
+  const read = readBulkValues(fields, response.formValues);
+  if (!read.ok) {
+    console.warn(`[bgmjb] まとめて設定の値を読めません: ${JSON.stringify(response.formValues)}`);
+    return { supported: false };
+  }
+
+  let open;
+  const applied = [];
+  for (const { field, next } of read.changed) {
+    // 「ほかの設定を開く」は設定ではないので、書かずに行き先だけ受け取る。
+    if (field.id === "open") {
+      open = field.choices[next];
+      continue;
+    }
+    const line = applyBulkChange(player, dimension, location, field, next);
+    if (line) applied.push(line);
+  }
+  if (applied.length === 0) {
+    // 画面を移るだけのときに「変更はありません」と出すと、
+    // 移った先で何か失敗したように見える。黙って移る。
+    if (!open) player.sendMessage("§7変更はありません。");
+    return { supported: true, open };
+  }
+  // 何が変わったかを全部出す。まとめて変えられる以上、
+  // 「押した覚えのない項目が変わっていた」に気づける形でなければいけない。
+  player.sendMessage(BULK_APPLIED_PREFIX + applied.join(BULK_APPLIED_SEP));
+  return { supported: true, open };
 }
 
 /**
@@ -1102,7 +1841,10 @@ async function pickSongForPlaylist(player, catalog, openRoot) {
  * 「← 戻る」の帰り先は引数で受け取る。`location` が無い場合
  * （リモコンが未リンク）はジュークボックスの音量の行を出さない。
  */
-export async function openSettings(player, { dimension, location, catalog, openRoot } = {}) {
+export async function openSettings(
+  player,
+  { dimension, location, catalog, openRoot, individual = false } = {}
+) {
   const hasJukebox = Boolean(dimension && location);
   const jukeboxVolume = hasJukebox ? getJukeboxVolume(dimension.id, location) : 1;
   const soloVolume = getSoloVolume(player);
@@ -1115,7 +1857,71 @@ export async function openSettings(player, { dimension, location, catalog, openR
   const redstone = hasJukebox ? getRedstoneEnabled(dimension.id, location) : false;
   const redstoneFinish = hasJukebox ? getRedstoneFinishEnabled(dimension.id, location) : false;
   const voting = hasJukebox ? getVotingEnabled(dimension.id, location) : false;
+  const sensor = hasJukebox ? getSensorMode(dimension.id, location) : undefined;
+  const particles = hasJukebox ? getParticleEnabled(dimension.id, location) : true;
+  const conditionCount = hasJukebox
+    ? Object.keys(getConditionSongs(dimension.id, location)).length
+    : 0;
+  const songGap = hasJukebox ? getSongGapSeconds(dimension.id, location) : 0;
+  const owner = hasJukebox ? getJukeboxOwner(dimension.id, location) : undefined;
+  const labelOn = hasJukebox ? getLabelEnabled(dimension.id, location) : false;
+  const progress = getProgressEnabled(player);
+  const soloConditionCount = Object.keys(getSoloConditionSongs(player)).length;
+  const playlistLength = hasJukebox ? getPlaylistSongIds(dimension.id, location).length : 0;
+  const queueLength = hasJukebox ? getQueueSongIds(dimension.id, location).length : 0;
+  // 見た目だけはブロック状態にあるので、記録ではなくブロックそのものから読む。
+  // 取れなければ既定（木製）として出す — 画面が開かないほうが困る。
+  const styleBlock = hasJukebox ? getJukeboxBlock(dimension, location) : undefined;
+  const style = styleBlock ? readStyle(styleBlock) : 0;
   const soloLoop = getSoloLoopMode(player);
+  const myJukeboxVolume = getPlayerJukeboxVolume(player);
+
+  // まとめて設定に載せる項目。**ここに挙げた id は通常の一覧には出さない**
+  // （出すと同じ設定への入口が 2 つ並んで、どちらが効くのか分からなくなる）。
+  const bulkIds = new Set([
+    "jukebox_loop",
+    "playlist",
+    "sensor",
+    "style",
+    "solo_loop",
+    "jukebox_volume",
+    "radius",
+    "song_gap",
+    "redstone",
+    "redstone_finish",
+    "voting",
+    "particles",
+    "lock",
+    "label",
+    "solo_volume",
+    "my_jukebox_volume",
+    "solo_mode",
+    "progress",
+  ]);
+
+  // 「ほかの設定を開く」の行き先。`ModalFormData` には送信ボタンしか無いので、
+  // 名前の入力やプレイリストの編集へはここからしか行けない。
+  const openTargets = [{ value: "", label: "開かない" }];
+  if (hasJukebox) {
+    // 今の名前はここにしか出ない（ボタンの一覧が入口ではなくなったため）。
+    openTargets.push({
+      value: "rename",
+      label: jukeboxName ? `名前: ${jukeboxName}` : "名前をつける",
+    });
+    openTargets.push({ value: "playlist_edit", label: `プレイリストを編集 (${playlistLength} 曲)` });
+    if (queueLength > 0) {
+      openTargets.push({ value: "queue_edit", label: `予約待ちの曲を編集 (${queueLength} 曲)` });
+    }
+    openTargets.push({
+      value: "conditions",
+      label: `時刻・天候で曲を変える (${conditionCount} 件)`,
+    });
+  }
+  openTargets.push({
+    value: "solo_conditions",
+    label: `個人BGMを条件で変える (${soloConditionCount} 件)`,
+  });
+  openTargets.push({ value: "individual", label: "1つずつ変える（説明つき）" });
 
   const buttons = [];
   if (hasJukebox) {
@@ -1127,9 +1933,8 @@ export async function openSettings(player, { dimension, location, catalog, openR
     buttons.push({ id: "playlist", label: `連続再生: ${playlistModeLabel(playlist)}` });
     buttons.push({
       id: "playlist_edit",
-      label: `プレイリストを編集 §7(${getPlaylistSongIds(dimension.id, location).length} 曲)`,
+      label: `プレイリストを編集 §7(${playlistLength} 曲)`,
     });
-    const queueLength = getQueueSongIds(dimension.id, location).length;
     if (queueLength > 0) {
       buttons.push({ id: "queue_edit", label: `予約待ちの曲を編集 §7(${queueLength} 曲)` });
     }
@@ -1144,36 +1949,145 @@ export async function openSettings(player, { dimension, location, catalog, openR
     });
     buttons.push({
       id: "redstone_finish",
-      label: `信号が切れても曲を最後まで: ${redstoneFinish ? "する" : "§7しない"}`,
+      label: `信号が切れる・人が離れても曲を最後まで: ${redstoneFinish ? "する" : "§7しない"}`,
     });
     buttons.push({
       id: "voting",
       label: `投票で次の曲を決める: ${voting ? "する" : "§7しない"}`,
     });
+    buttons.push({
+      id: "sensor",
+      label: `人が近づいたら鳴らす: ${sensorModeLabel(sensor)}`,
+    });
+    buttons.push({ id: "style", label: `見た目: ${STYLE_LABELS[style]}` });
+    buttons.push({
+      id: "conditions",
+      label: `時刻・天候で曲を変える §7(${conditionCount} 件)`,
+    });
+    buttons.push({
+      id: "particles",
+      label: `音符を出す: ${particles ? "出す" : "§7出さない"}`,
+    });
+    buttons.push({ id: "song_gap", label: `曲間の間: ${songGap} 秒` });
+    buttons.push({
+      id: "lock",
+      label:
+        `この台を自分だけが操作できるようにする: ${owner ? "ON" : "§7OFF"}` +
+        (owner ? ` §7(${owner.name})` : ""),
+    });
+    buttons.push({ id: "label", label: `曲名を表示する: ${labelOn ? "ON" : "§7OFF"}` });
   }
   buttons.push({ id: "solo_loop", label: `個人BGMのループ: ${loopModeLabel(soloLoop)}` });
   buttons.push({ id: "solo_volume", label: `個人BGMの音量: ${volumeLabel(soloVolume)}` });
+  // 台ごとの音量（上）と違い、こちらは**自分にだけ**効く倍率。どの台にも掛かるので
+  // リンクしていないリモコンから開いた場合でも出す。
+  buttons.push({
+    id: "my_jukebox_volume",
+    label: `ジュークボックスの音量（自分だけ）: ${volumeLabel(myJukeboxVolume)}`,
+  });
   buttons.push({
     id: "solo_mode",
     label: `個人BGMの鳴らし方: ${usePlaysound ? "playsound（既定）" : "/music"}`,
   });
-  buttons.push({ id: "back", label: "← 戻る" });
-
-  const chosen = await showButtons(player, {
-    body:
-      "変更したい項目を選んでください。\n" +
-      "§7音量とループはこのあと再生する曲（ループは今の曲の切れ目）から反映されます。",
-    buttons,
+  buttons.push({ id: "progress", label: `再生中のバーを表示: ${progress ? "ON" : "§7OFF"}` });
+  buttons.push({
+    id: "solo_conditions",
+    label: `個人BGMを条件で変える §7(${soloConditionCount} 件)`,
   });
+  buttons.push({ id: "back", label: "戻る" });
+
+  // --- 設定を開いたら、まずスイッチ・つまみ・選択の 1 枚 ------------------------
+  //
+  // ボタンの一覧を先に出すと、押した人が見るのはボタンの画面であって、
+  // スイッチが 1 タップ先にあることは画面を見ても分からない（2026-09-20）。
+  let chosen;
+  if (!individual) {
+    const result = await openBulkSettings(player, {
+      dimension,
+      location,
+      state: {
+        hasJukebox,
+        volumeStep: catalog && catalog.volumeStep ? catalog.volumeStep : VOLUME_STEP_PERCENT,
+        jukeboxVolume,
+        radius,
+        songGap,
+        jukeboxLoop,
+        playlist,
+        sensor,
+        style,
+        soloLoop,
+        redstone,
+        redstoneFinish,
+        voting,
+        particles,
+        locked: Boolean(owner),
+        // 他人がロックしている台では、そのスイッチ自体を出さない
+        // （押せるのに何も起きないより、無いほうが分かる）。
+        lockedByOther: Boolean(owner) && owner.id !== player.id,
+        labelOn,
+        soloVolume,
+        myJukeboxVolume,
+        usePlaysound,
+        progress,
+        openTargets,
+      },
+    });
+    if (!result.supported) {
+      // 「開いても何も起きない」を作らない。全部ボタンで並べた画面へ落とす。
+      player.sendMessage(
+        "§c設定の画面を開けませんでした。§7ボタンで 1 つずつ変える画面に切り替えます。"
+      );
+      individual = "all";
+    } else if (result.open === "individual") {
+      await openSettings(player, { dimension, location, catalog, openRoot, individual: true });
+      return;
+    } else if (result.open) {
+      // 「ほかの設定を開く」で選ばれた画面は、ボタンで押されたのと同じ扱いにする
+      // （行き先ごとの処理をもう一組書くと、片方だけ直す食い違いが生まれる）。
+      chosen = { id: result.open };
+    } else {
+      if (openRoot) await openRoot();
+      return;
+    }
+  }
+
+  // スイッチの画面に載せた項目は、1 つずつの画面でだけ並べる。
+  // `"all"` はスイッチの画面が開けなかったときの退避で、全部ボタンで出す。
+  // **`individual` が確定してから絞る**（上の退避で書き換わるため）。
+  const shown = buttons.filter(
+    (button) =>
+      button.id === "back" || individual === "all" || bulkIds.has(button.id) === individual
+  );
+
+  if (!chosen) {
+    chosen = await showButtons(player, {
+      body:
+        (individual === "all"
+          ? "ボタンで 1 つずつ変える画面です。\n"
+          : "1 つずつ変える画面です。\n§7スイッチでまとめて変えるなら「戻る」から。\n") +
+        "§7音量とループはこのあと再生する曲（ループは今の曲の切れ目）から反映されます。" +
+        // ロックは「なぜ触れないのか」がその場で分かることが肝心なので、
+        // 掛けた本人にも他人にも同じ 1 行を出す。
+        (owner ? `\n§eこの台は ${owner.name} がロックしています。` : ""),
+      buttons: shown,
+    });
+  }
   // 閉じられた場合はそこで終わり。ここでメインメニューを開き直すと、
   // 「閉じる → 開く」を延々と繰り返す輪ができてしまう。
   if (!chosen) return;
   if (chosen.id === "back") {
+    // 1 つずつの画面からは、メインメニューではなくスイッチの画面へ戻る。
+    // `"all"` はそのスイッチの画面が開けなかった結果なので、戻ると輪になる。
+    if (individual === true) {
+      await openSettings(player, { dimension, location, catalog, openRoot });
+      return;
+    }
     if (openRoot) await openRoot();
     return;
   }
 
-  const reopen = () => openSettings(player, { dimension, location, catalog, openRoot });
+  const reopen = () =>
+    openSettings(player, { dimension, location, catalog, openRoot, individual });
 
   if (chosen.id === "rename") {
     const result = await askText(
@@ -1205,6 +2119,8 @@ export async function openSettings(player, { dimension, location, catalog, openR
       player.sendMessage(
         `§a聞こえる範囲を ${next} ブロックにしました。§7次に再生する曲から反映されます。`
       );
+      // 決めた直後に円を描いて、どこまで届くのかをその場で見せる。
+      previewRadius(dimension, location, next);
     }
     await reopen();
     return;
@@ -1283,8 +2199,9 @@ export async function openSettings(player, { dimension, location, catalog, openR
   if (chosen.id === "redstone_finish") {
     const next = await askChoice(
       player,
-      "信号が切れても曲を最後まで\n§7しないと、信号が切れた瞬間に曲が止まります。" +
-        "\n§7すると、今鳴っている曲の終わりまで鳴らしてから止まります。",
+      "信号が切れる・人が離れても曲を最後まで\n§7しないと、信号が切れた瞬間に曲が止まります。" +
+        "\n§7すると、今鳴っている曲の終わりまで鳴らしてから止まります。" +
+        "\n§7レッドストーンの信号が切れたときと、感知で人が離れたときの両方に効きます。",
       [
         { value: false, label: "しない" },
         { value: true, label: "する" },
@@ -1297,6 +2214,195 @@ export async function openSettings(player, { dimension, location, catalog, openR
         next
           ? "§a信号が切れても曲を最後まで鳴らすようにしました。"
           : "§7信号が切れたら即座に止まるようにしました。"
+      );
+    }
+    await reopen();
+    return;
+  }
+
+  if (chosen.id === "sensor") {
+    const next = await askChoice(
+      player,
+      "人が近づいたら鳴らす\n" +
+        "§7感知する距離は「聞こえる範囲」と同じです。専用の距離は増やしていません。\n" +
+        "§7近づいた人には前回の曲を鳴らします。一度も鳴らしていない台では何も起きません。\n" +
+        "§7人が居なくなったら止まります（「人が離れても曲を最後まで」が有効なら曲の終わりまで）。",
+      SENSOR_CHOICES,
+      sensor
+    );
+    if (next !== undefined) {
+      setSensorMode(dimension.id, location, next);
+      player.sendMessage(`§a人が近づいたときの動きを「${sensorModeLabel(next)}」にしました。`);
+    }
+    await reopen();
+    return;
+  }
+
+  if (chosen.id === "style") {
+    const block = getJukeboxBlock(dimension, location);
+    if (!block) {
+      player.sendMessage("§cブロックが見つかりません。");
+      await reopen();
+      return;
+    }
+    const next = await askChoice(
+      player,
+      "見た目\n§7色が変わるだけで、音や設定は変わりません。",
+      STYLE_CHOICES,
+      readStyle(block)
+    );
+    if (next !== undefined) {
+      // 選んでいる間に壊されていることがあるので、書き込む直前にもう一度取り直す。
+      const target = getJukeboxBlock(dimension, location);
+      if (!target) {
+        player.sendMessage("§cブロックが見つかりません。");
+      } else if (applyStyle(player, target, next)) {
+        player.sendMessage(`§a見た目を「${STYLE_LABELS[next]}」にしました。`);
+      }
+    }
+    await reopen();
+    return;
+  }
+
+  if (chosen.id === "conditions") {
+    await openConditionMenu(player, dimension, location, catalog, reopen);
+    return;
+  }
+
+  if (chosen.id === "solo_conditions") {
+    await openSoloConditionMenu(player, catalog, reopen);
+    return;
+  }
+
+  if (chosen.id === "song_gap") {
+    const value = await askSongGap(player, songGap);
+    if (value !== undefined) {
+      const next = setSongGapSeconds(dimension.id, location, value);
+      player.sendMessage(
+        next === 0
+          ? "§7曲と曲のあいだを空けないようにしました。"
+          : `§a曲と曲のあいだを ${next} 秒にしました。§7次の曲の切れ目から効きます。`
+      );
+    }
+    await reopen();
+    return;
+  }
+
+  if (chosen.id === "lock") {
+    // 人の掛けたロックを画面から奪えてしまっては、掛ける意味が無い。
+    if (owner && owner.id !== player.id) {
+      player.sendMessage(
+        `§cこの台は ${owner.name} がロックしています。解除できるのは本人だけです。`
+      );
+      await reopen();
+      return;
+    }
+    const next = await askChoice(
+      player,
+      "この台を自分だけが操作できるようにする\n" +
+        "§7ON にすると、あなた以外はこの台を操作できなくなります" +
+        "（ブロック・リモコン・ディスクのどれからでも）。\n" +
+        "§c壊されるのは止められません。それはワールドの保護設定の役目です。",
+      [
+        { value: false, label: "OFF" },
+        { value: true, label: "ON" },
+      ],
+      Boolean(owner)
+    );
+    if (next !== undefined) {
+      const applied = setJukeboxOwner(dimension.id, location, next ? player : undefined);
+      player.sendMessage(
+        applied
+          ? `§aこの台を ${applied.name} だけが操作できるようにしました。`
+          : "§7この台のロックを解除しました。"
+      );
+    }
+    await reopen();
+    return;
+  }
+
+  if (chosen.id === "label") {
+    const next = await askChoice(
+      player,
+      "曲名を表示する\n§7鳴っているあいだ、台の上に今の曲名が浮かびます。",
+      [
+        { value: false, label: "OFF" },
+        { value: true, label: "ON" },
+      ],
+      labelOn
+    );
+    if (next !== undefined) {
+      setLabelEnabled(dimension.id, location, next);
+      // 札は曲を鳴らし始めるときにしか作り直さないので、ここで出し直す。
+      // これが無いと「切ったのに今の曲のあいだは浮いたまま」になる。
+      refreshLabel(dimension, location);
+      player.sendMessage(
+        next
+          ? "§a台の上に曲名を出すようにしました。"
+          : "§7台の上の曲名を出さないようにしました。"
+      );
+    }
+    await reopen();
+    return;
+  }
+
+  if (chosen.id === "progress") {
+    const next = await askChoice(
+      player,
+      "再生中のバーを表示\n" +
+        "§7画面下のアクションバーに、今の曲名と進み具合を出します。\n" +
+        "§7この設定はあなたにだけ効きます。",
+      [
+        { value: false, label: "OFF" },
+        { value: true, label: "ON" },
+      ],
+      progress
+    );
+    if (next !== undefined) {
+      setProgressEnabled(player, next);
+      player.sendMessage(
+        next ? "§a再生中のバーを出すようにしました。" : "§7再生中のバーを出さないようにしました。"
+      );
+    }
+    await reopen();
+    return;
+  }
+
+  if (chosen.id === "particles") {
+    const next = await askChoice(
+      player,
+      "音符を出す\n§7鳴っているあいだ、ジュークボックス（とスピーカー）の上に音符が飛びます。",
+      [
+        { value: false, label: "出さない" },
+        { value: true, label: "出す" },
+      ],
+      particles
+    );
+    if (next !== undefined) {
+      setParticleEnabled(dimension.id, location, next);
+      player.sendMessage(
+        next ? "§a音符を出すようにしました。" : "§7音符を出さないようにしました。"
+      );
+    }
+    await reopen();
+    return;
+  }
+
+  // 台ごとの音量（jukebox_volume）とは別物なので、下の共通処理には流さない。
+  if (chosen.id === "my_jukebox_volume") {
+    const value = await askVolume(
+      player,
+      "BGMジュークボックス: 音量",
+      "ジュークボックスの音量（自分だけ）\n" +
+        "§7この設定は自分にだけ効きます。次に鳴る曲から反映されます。\n" +
+        "§7台の音量と掛け合わさります。0% にすると、どの台の音も自分には聞こえません。",
+      myJukeboxVolume,
+      catalog && catalog.volumeStep ? catalog.volumeStep : VOLUME_STEP_PERCENT
+    );
+    if (value !== undefined) {
+      setPlayerJukeboxVolume(player, value);
+      player.sendMessage(
+        `§aジュークボックスの音量（自分だけ）を ${volumeLabel(value)} にしました。`
       );
     }
     await reopen();
@@ -1375,6 +2481,355 @@ export async function openSettings(player, { dimension, location, catalog, openR
   await reopen();
 }
 
+// --- 時刻・天候で曲を変える --------------------------------------------------------
+
+/**
+ * 条件の見出し。並びは `CONDITION_KEYS`（雨 → 昼 → 夜）に従う。
+ * 雨を先頭に置いているのは、実際の判定でも雨が時刻より優先されるため
+ * （画面の並びと判定の順を揃えておくと、なぜ雨が勝つのかを説明しなくて済む）。
+ */
+const CONDITION_LABELS = {
+  [CONDITION_COMBAT]: "戦闘中",
+  [CONDITION_UNDERGROUND]: "地下",
+  [CONDITION_RAIN]: "雨・雷雨",
+  [CONDITION_DAY]: "昼",
+  [CONDITION_NIGHT]: "夜",
+};
+
+/**
+ * 時刻・天候ごとに流す曲を割り当てる。
+ *
+ * 3 つしか条件が無いので、一覧・割り当て・取り消しを 1 画面ずつで済ませる。
+ * 曲の選び方は**プレイリスト編集と同じ導線**（`pickSongForPlaylist`）を使い回す —
+ * 「カテゴリ→曲」の画面をもう一組作ると、片方だけ検索が付く等の食い違いが生まれる。
+ */
+export async function openConditionMenu(player, dimension, location, catalog, openRoot) {
+  await runConditionMenu(player, catalog, openRoot, {
+    keys: CONDITION_KEYS,
+    read: () => getConditionSongs(dimension.id, location),
+    write: (condition, songId) => setConditionSong(dimension.id, location, condition, songId),
+    body:
+      "条件に合う曲があれば、その曲に切り替えます。\n" +
+      "§7雨のときは時刻より雨が優先されます。\n" +
+      "§7切り替わるのは曲の切れ目です。鳴っている曲を途中で止めることはありません。",
+    reopen: () => openConditionMenu(player, dimension, location, catalog, openRoot),
+  });
+}
+
+/**
+ * 個人BGM の条件（`openConditionMenu` の個人版）。
+ *
+ * **地下はここにしか出さない。** 台は動かないので、その台にとって「地下かどうか」は
+ * 常に同じ値になり条件として意味を持たない（それなら最初からその曲を選べばよい）。
+ */
+export async function openSoloConditionMenu(player, catalog, openRoot) {
+  await runConditionMenu(player, catalog, openRoot, {
+    keys: SOLO_CONDITION_KEYS,
+    read: () => getSoloConditionSongs(player),
+    write: (condition, songId) => setSoloConditionSong(player, condition, songId),
+    body:
+      "自分の個人BGMを条件で切り替えます。\n" +
+      "§7上にあるものほど優先します（戦闘中、地下、雨、夜、昼 の順）。\n" +
+      "§7切り替わるのは曲の切れ目です。鳴っている曲を途中で止めることはありません。",
+    reopen: () => openSoloConditionMenu(player, catalog, openRoot),
+  });
+}
+
+/**
+ * 条件ごとの割り当て画面の中身。台用と個人BGM用で**同じ 1 本**を使う。
+ *
+ * 画面を 2 つに分けて書くと、片方にだけ「消えた曲」の断りが付く等の食い違いが
+ * 生まれる（条件の数と読み書きの先だけが違い、操作は完全に同じ）。
+ */
+async function runConditionMenu(player, catalog, openRoot, spec) {
+  const assigned = spec.read();
+
+  const buttons = spec.keys.map((condition) => {
+    const songId = assigned[condition];
+    const song = resolveSong(catalog, songId);
+    // 「まだ決めていない」と「決めたが曲が消えた」は別物。パックを作り直したときに
+    // 黙って未設定へ戻すと、消えたことに気づけないまま条件が効かなくなる。
+    let value;
+    if (!songId) value = "§7未設定";
+    else if (!song) value = "§7(この曲は見つかりません)";
+    else value = song.displayName;
+    return { id: "condition", condition, label: `${CONDITION_LABELS[condition]}: ${value}` };
+  });
+  buttons.push({ id: "back", label: "戻る" });
+
+  const chosen = await showButtons(player, { body: spec.body, buttons });
+  if (!chosen) return;
+  if (chosen.id === "back") {
+    if (openRoot) await openRoot();
+    return;
+  }
+
+  const reopen = spec.reopen;
+  const heading = CONDITION_LABELS[chosen.condition];
+
+  const action = await showButtons(player, {
+    body: `${heading} に流す曲`,
+    buttons: [
+      { id: "pick", label: "§a曲を選ぶ" },
+      { id: "clear", label: "§c割り当てを消す" },
+      { id: "back", label: "戻る" },
+    ],
+  });
+  if (!action || action.id === "back") {
+    await reopen();
+    return;
+  }
+
+  if (action.id === "clear") {
+    spec.write(chosen.condition, undefined);
+    player.sendMessage(`§7${heading} の割り当てを消しました。`);
+    await reopen();
+    return;
+  }
+
+  // 「← 戻る」で抜けた場合は pickSongForPlaylist 側が reopen を呼ぶので、ここでは何もしない。
+  const picked = await pickSongForPlaylist(player, catalog, reopen);
+  if (!picked) return;
+  spec.write(chosen.condition, picked.id);
+  player.sendMessage(`§a${heading} に「${picked.displayName}」を割り当てました。`);
+  await reopen();
+}
+
+// --- スピーカー ----------------------------------------------------------------
+
+/**
+ * スピーカーを素手で右クリックしたときの画面。
+ *
+ * **繋ぐ操作はここには無い**（リモコンで右クリックする main.js 側の経路）。
+ * ここは「今どこに繋がっているか」の確認と解除だけに絞る — スピーカー側から
+ * 台を選ばせると、リモコンと二通りの繋ぎ方ができて、どちらが正かが曖昧になる。
+ *
+ * `catalog` は受け取るだけで使っていない。ほかのメニューと呼び出しの形を揃えておく
+ * （曲名を出したくなったときの差し込み先でもある）。
+ */
+export async function openSpeakerMenu(player, dimension, location, catalog) {
+  const key = getSpeakerLink(dimension.id, location);
+
+  if (!key) {
+    await showButtons(player, {
+      title: SPEAKER_TITLE,
+      body:
+        "繋ぎ先: §c未設定\n" +
+        "§7リモコンを持ってこのスピーカーを右クリックすると、" +
+        "リモコンが操作している台に繋がります。",
+      buttons: [{ id: "back", label: "閉じる" }],
+    });
+    return;
+  }
+
+  const link = parseBlockKey(key);
+  let body;
+  if (!link) {
+    // 記録は残っているのに読めない。解除の道だけは残す（でないと外す手段が無くなる）。
+    body = "繋ぎ先: §c記録が読めません\n§7一度リンクを解除してから繋ぎ直してください。";
+  } else {
+    // 「遠くて読み込まれていない」と「壊された」は原因も対処も違う。
+    // リモコンと同じ言い分け（resolveLinkedJukebox）をそのまま出す。
+    const target = resolveLinkedJukebox(link);
+    body =
+      `繋ぎ先: §f${jukeboxLabel(link.dimensionId, link.location)}\n` +
+      `§7${formatLinkLabel(link.dimensionId, link.location)}` +
+      (target.block ? "" : `\n§c${target.error}`);
+  }
+
+  const chosen = await showButtons(player, {
+    title: SPEAKER_TITLE,
+    body,
+    buttons: [
+      { id: "unlink", label: "§c リンクを解除" },
+      { id: "back", label: "閉じる" },
+    ],
+  });
+  if (!chosen || chosen.id !== "unlink") return;
+
+  setSpeakerLink(dimension.id, location, undefined);
+  player.sendMessage("§7スピーカーのリンクを解除しました。");
+}
+
+// --- エリア標・拡声器 -------------------------------------------------------------
+
+/**
+ * 台に繋ぐブロック（エリア標・拡声器）を素手で右クリックしたときの画面。
+ *
+ * **スピーカーとまったく同じ作り**にしてある — 繋ぐのはリモコン、ここは
+ * 「今どこに繋がっているか」の確認と解除だけ。3 種類で導線が違うと、
+ * どれがどの繋ぎ方だったかを覚えていられない。
+ */
+async function openLinkedBlockMenu(player, dimension, location, spec) {
+  const key = getBlockLink(spec.prefix, dimension.id, location);
+
+  if (!key) {
+    await showButtons(player, {
+      title: spec.title,
+      body:
+        "繋ぎ先: §c未設定\n" +
+        `§7リモコンを持ってこの${spec.noun}を右クリックすると、` +
+        "リモコンが操作している台に繋がります。" +
+        (spec.hint ? `\n§7${spec.hint}` : ""),
+      buttons: [{ id: "back", label: "閉じる" }],
+    });
+    return;
+  }
+
+  const link = parseBlockKey(key);
+  let body;
+  if (!link) {
+    // 記録は残っているのに読めない。解除の道だけは残す（でないと外す手段が無くなる）。
+    body = "繋ぎ先: §c記録が読めません\n§7一度リンクを解除してから繋ぎ直してください。";
+  } else {
+    const target = resolveLinkedJukebox(link);
+    body =
+      `繋ぎ先: §f${jukeboxLabel(link.dimensionId, link.location)}\n` +
+      `§7${formatLinkLabel(link.dimensionId, link.location)}` +
+      (target.block ? "" : `\n§c${target.error}`) +
+      (spec.describe ? `\n${spec.describe(key)}` : "");
+  }
+
+  const chosen = await showButtons(player, {
+    title: spec.title,
+    body,
+    buttons: [
+      { id: "unlink", label: "§c リンクを解除" },
+      { id: "back", label: "閉じる" },
+    ],
+  });
+  if (!chosen || chosen.id !== "unlink") return;
+
+  setBlockLink(spec.prefix, dimension.id, location, undefined);
+  player.sendMessage(`§7${spec.noun}のリンクを解除しました。`);
+}
+
+/**
+ * エリア標。**同じ台に繋がっている標が今何個あるか**をここで出す。
+ *
+ * 1 個だけでは箱にならず従来どおりの球に倒れる（置き途中で鳴らなくならないための
+ * 仕様）。それを知らずに 1 個置いて「効かない」と見えるのが一番困るので、
+ * 画面に数を出して、あと何個要るのかが分かるようにする。
+ */
+export async function openAreaMenu(player, dimension, location, catalog) {
+  await openLinkedBlockMenu(player, dimension, location, {
+    title: AREA_TITLE,
+    noun: "エリア標",
+    prefix: DP_AREA_LINK_PREFIX,
+    hint: "2 個以上を同じ台に繋ぐと、その全部を囲む直方体が鳴る範囲になります。",
+    describe: (key) => {
+      let count;
+      try {
+        count = listLinkedTo(DP_AREA_LINK_PREFIX, key).length;
+      } catch (err) {
+        // 記録を舐められないだけ。数が出ないことより、画面が開かないほうが困る。
+        return "§7この台に繋がっているエリア標の数を数えられませんでした。";
+      }
+      return count >= 2
+        ? `§aこの台には ${count} 個のエリア標が繋がっています。\n` +
+            "§7その全部を囲む直方体が、この台の鳴る範囲です。"
+        : `§eこの台に繋がっているエリア標は ${count} 個です。\n` +
+            "§7もう 1 個以上繋ぐまでは、今までどおりの「聞こえる範囲」（球）で鳴ります。";
+    },
+  });
+}
+
+/** 拡声器。繋いだ台はディメンションを問わず全員に届く（エリア標より強い）。 */
+export async function openBroadcastMenu(player, dimension, location, catalog) {
+  await openLinkedBlockMenu(player, dimension, location, {
+    title: BROADCAST_TITLE,
+    noun: "拡声器",
+    prefix: DP_BROADCAST_LINK_PREFIX,
+    hint: "繋いだ台は、ディメンションを問わず全員に同じ音量で鳴ります。",
+    describe: () =>
+      "§7この台はディメンションを問わず全員に鳴ります。\n" +
+      "§7エリア標も繋いである場合は拡声器が勝ちます。",
+  });
+}
+
+// --- ジングル装置 -----------------------------------------------------------------
+
+/**
+ * ジングル装置を素手で右クリックしたときの画面。
+ *
+ * 台とは無関係に単体で動く。BGM を止めずに上へ重ねて 1 回だけ鳴らすので、
+ * ここに「停止」も「ループ」も無い（止める対象がそもそも無い）。
+ */
+export async function openJingleMenu(player, dimension, location, catalog) {
+  const songId = getJingleSongId(dimension.id, location);
+  const song = resolveSong(catalog, songId);
+  const radius = getJingleRadius(dimension.id, location);
+  const trigger = getJingleTrigger(dimension.id, location);
+
+  // 「まだ決めていない」と「決めたが曲が消えた」は別物（条件の画面と同じ言い分け）。
+  let songValue;
+  if (!songId) songValue = "§7未設定";
+  else if (!song) songValue = "§7(この曲は見つかりません)";
+  else songValue = song.displayName;
+
+  const buttons = [
+    { id: "song", label: `曲: ${songValue}` },
+    { id: "radius", label: `鳴る範囲: ${radius} ブロック` },
+    { id: "trigger", label: `発火: ${jingleTriggerLabel(trigger)}` },
+  ];
+  if (songId) buttons.push({ id: "clear", label: "§c曲の割り当てを消す" });
+  buttons.push({ id: "back", label: "閉じる" });
+
+  const chosen = await showButtons(player, {
+    title: JINGLE_TITLE,
+    body:
+      "BGM を止めずに、短い音を 1 回だけ重ねて鳴らします。\n" +
+      "§7曲と発火の両方を決めるまでは鳴りません。",
+    buttons,
+  });
+  if (!chosen || chosen.id === "back") return;
+
+  const reopen = () => openJingleMenu(player, dimension, location, catalog);
+
+  if (chosen.id === "clear") {
+    setJingleSongId(dimension.id, location, undefined);
+    player.sendMessage("§7ジングル装置の曲を消しました。");
+    await reopen();
+    return;
+  }
+
+  if (chosen.id === "song") {
+    // 「← 戻る」で抜けた場合は pickSongForPlaylist 側が reopen を呼ぶ。
+    const picked = await pickSongForPlaylist(player, catalog, reopen);
+    if (!picked) return;
+    setJingleSongId(dimension.id, location, picked.id);
+    player.sendMessage(`§aジングル装置に「${picked.displayName}」を割り当てました。`);
+    await reopen();
+    return;
+  }
+
+  if (chosen.id === "radius") {
+    const value = await askJingleRadius(player, radius);
+    if (value !== undefined) {
+      const next = setJingleRadius(dimension.id, location, value);
+      player.sendMessage(`§aジングル装置の鳴る範囲を ${next} ブロックにしました。`);
+      previewRadius(dimension, location, next);
+    }
+    await reopen();
+    return;
+  }
+
+  const next = await askChoice(
+    player,
+    "発火\n" +
+      "§7「人が入ったら」は、鳴る範囲に誰かが入った瞬間に 1 回だけ鳴ります" +
+      "（居続けても鳴り続けません）。\n" +
+      "§7「信号が入ったら」はレッドストーンの信号が入った瞬間です。",
+    JINGLE_TRIGGER_CHOICES,
+    trigger
+  );
+  if (next !== undefined) {
+    setJingleTrigger(dimension.id, location, next);
+    player.sendMessage(`§aジングル装置の発火を「${jingleTriggerLabel(next)}」にしました。`);
+  }
+  await reopen();
+}
+
 /**
  * 曲を名前で絞り込む。
  *
@@ -1433,7 +2888,7 @@ async function openSearchMenu(player, dimension, location, catalog, mode, openRo
     // どのカテゴリの曲かも出す。同じ名前が別カテゴリにあることがある。
     label: `${match.song.displayName}\n§7${match.category.displayName}`,
   }));
-  buttons.push({ id: "back", label: "← 戻る" });
+  buttons.push({ id: "back", label: "戻る" });
 
   const capped = matches.length >= SEARCH_RESULT_LIMIT;
   const chosen = await showButtons(player, {
@@ -1465,14 +2920,14 @@ async function openFavoritesMenu(player, dimension, location, catalog, mode, ope
   if (songs.length === 0) {
     player.sendMessage(
       "§7お気に入りはまだありません。§7曲を再生したあと、メインメニューの" +
-        "「☆ お気に入りに追加」で登録できます。"
+        "「お気に入りに追加」で登録できます。"
     );
     if (openRoot) await openRoot();
     return;
   }
 
-  const buttons = songs.map((song) => ({ id: "song", song, label: `★ ${song.displayName}` }));
-  buttons.push({ id: "back", label: "← 戻る" });
+  const buttons = songs.map((song) => ({ id: "song", song, label: `${song.displayName}` }));
+  buttons.push({ id: "back", label: "戻る" });
 
   const chosen = await showButtons(player, {
     body:
@@ -1489,9 +2944,9 @@ async function openFavoritesMenu(player, dimension, location, catalog, mode, ope
   const action = await showButtons(player, {
     body: `「${chosen.song.displayName}」`,
     buttons: [
-      { id: "play", label: "▶ 再生" },
-      { id: "remove", label: "☆ お気に入りから外す" },
-      { id: "back", label: "← 戻る" },
+      { id: "play", label: "再生" },
+      { id: "remove", label: "お気に入りから外す" },
+      { id: "back", label: "戻る" },
     ],
   });
   if (!action || action.id === "back") {
@@ -1521,12 +2976,12 @@ async function openCategoryMenu(player, dimension, location, catalog, mode, open
   }));
   // 曲が少ないうちは出さない。数曲しか無いのに検索ボタンがあるほうが邪魔になる。
   if (totalSongs(catalog) >= SEARCH_MIN_SONGS) {
-    buttons.unshift({ id: "search", label: "🔍 曲を名前で探す" });
+    buttons.unshift({ id: "search", label: "曲を名前で探す" });
   }
   if (getFavoriteSongIds(player).length > 0) {
-    buttons.unshift({ id: "favorites", label: "★ お気に入りから選ぶ" });
+    buttons.unshift({ id: "favorites", label: "お気に入りから選ぶ" });
   }
-  buttons.push({ id: "back", label: "← 戻る" });
+  buttons.push({ id: "back", label: "戻る" });
 
   const modeLabel = mode === MODE_SOLO ? "個人BGM" : "ジュークボックス";
   const chosen = await showButtons(player, {
@@ -1555,7 +3010,7 @@ async function openSongMenu(player, dimension, location, catalog, mode, category
     song,
     label: song.displayName,
   }));
-  buttons.push({ id: "back", label: "← 戻る" });
+  buttons.push({ id: "back", label: "戻る" });
 
   const chosen = await showButtons(player, {
     body: `${category.displayName}: 曲を選んでください。`,

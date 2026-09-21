@@ -9,6 +9,9 @@ import {
   world,
   system,
   commandLog,
+  particleLog,
+  actionBarLog,
+  fakeEntities,
   advanceTicks,
   settle,
   resetStub,
@@ -51,16 +54,35 @@ import {
   findSongs,
   openMainMenu,
   openRemoteMenu,
+  openSpeakerMenu,
+  buildBulkFields,
+  readBulkValues,
 } from "../../addon/BgmJukeboxBP/scripts/ui.js";
 import * as playbackModule from "../../addon/BgmJukeboxBP/scripts/playback.js";
 import {
   BLOCK_ID,
   ITEM_REMOTE_ID,
+  ITEM_DISC_ID,
+  BLOCK_SPEAKER_ID,
   JUKEBOX_BLOCK_KEY_PREFIXES,
   MAX_PLAYLIST_LENGTH,
   MAX_QUEUE_LENGTH,
   MAX_FAVORITES,
   VOTE_WINDOW_TICKS,
+  BLOCK_AREA_ID,
+  BLOCK_BROADCAST_ID,
+  BLOCK_JINGLE_ID,
+  ENTITY_LABEL_ID,
+  DP_AREA_LINK_PREFIX,
+  DP_BROADCAST_LINK_PREFIX,
+  CONDITION_COMBAT,
+  CONDITION_UNDERGROUND,
+  CONDITION_RAIN,
+  CONDITION_NIGHT,
+  CONDITION_DAY,
+  CONDITION_KEYS,
+  SOLO_CONDITION_KEYS,
+  MONSTER_FAMILY,
 } from "../../addon/BgmJukeboxBP/scripts/constants.js";
 import { CATALOG, SOUND_EVENTS } from "../../addon/BgmJukeboxBP/scripts/data/catalog_data.js";
 import * as favoritesModule from "../../addon/BgmJukeboxBP/scripts/favorites.js";
@@ -78,11 +100,21 @@ function group(name) {
   currentGroup = name;
 }
 
+/**
+ * main.js の巡回が覚えている「直前の状態」を捨てる後始末。
+ *
+ * main.js は動的 import なので、ここまでのテストでは未読み込み。読み込んだ時点で
+ * 差し替える（動的プロパティと違って `resetStub()` では消えないため、放っておくと
+ * 前のテストの状態が次のテストの「初回観測」を初回でなくしてしまう）。
+ */
+let resetMainPollState = () => {};
+
 async function test(name, fn) {
   resetStub();
   resetForms();
   resetPlaybackState();
   votingModule.resetVotingState();
+  resetMainPollState();
   try {
     await fn();
     results.push({ ok: true, name: `${currentGroup} / ${name}` });
@@ -642,7 +674,7 @@ await test("AC-14: 再生済みなら前回の曲ボタンが出る", () => {
     buttons.map((b) => b.id),
     ["play_jukebox", "play_solo", "stop", "again_jukebox", "fav_jukebox", "settings"]
   );
-  assert.equal(buttons[3].label, "▶ 前回の曲をもう一度再生: X");
+  assert.equal(buttons[3].label, "前回の曲をもう一度再生: X");
 });
 
 await test("ジュークボックス型と個人BGM型の前回の曲は独立して出る", () => {
@@ -697,7 +729,11 @@ await test("ブロックを壊すと前回の曲の記録も消える", async ()
   onJukeboxRemoved(block.dimension, LOC);
   const { getJukeboxLastSong } = await import("../../addon/BgmJukeboxBP/scripts/memory.js");
   assert.equal(getJukeboxLastSong(DIM_ID, LOC), undefined);
-  assert.equal(world.getDynamicPropertyIds().length, 0);
+  // **ブロック単位のキーが 1 つも残っていないこと。** 接頭辞の足し忘れを捕まえるのが
+  // この検査の目的なので、座標を埋め込んだキー（`|` を含む）だけを数える。
+  // 再生回数のようなワールド全体の記録は、台を壊しても残るのが正しい。
+  const blockScoped = world.getDynamicPropertyIds().filter((id) => id.includes("|"));
+  assert.deepEqual(blockScoped, []);
 });
 
 group("孤立した記録の回収");
@@ -803,7 +839,7 @@ await test("AC-1: メインメニューに3ボタンが表示される", async (
     "ジュークボックスとして再生",
     "個人BGMとして再生",
     "停止",
-    "⚙ 音量などの設定",
+    "音量などの設定",
   ]);
 });
 
@@ -812,7 +848,7 @@ await test("AC-2: カテゴリを選ぶと所属する3曲がボタンで表示�
   const player = new FakePlayer("p1");
   pressSequence(["ジュークボックスとして再生", "カテゴリA"]);
   await settle(openMainMenu(player, block, uiCatalog()));
-  assert.deepEqual(formLog[2].buttons, ["曲A1", "曲A2", "曲A3", "← 戻る"]);
+  assert.deepEqual(formLog[2].buttons, ["曲A1", "曲A2", "曲A3", "戻る"]);
 });
 
 await test("AC-9: 再生するとアクションバーに曲名が出る (FR-5)", async () => {
@@ -820,7 +856,7 @@ await test("AC-9: 再生するとアクションバーに曲名が出る (FR-5)"
   const player = new FakePlayer("p1");
   pressSequence(["ジュークボックスとして再生", "カテゴリA", "曲A2"]);
   await settle(openMainMenu(player, block, uiCatalog()));
-  assert.equal(player.actionBar, "▶ 再生中: 曲A2");
+  assert.equal(player.actionBar, "再生中: 曲A2");
   assert.equal(playSoundCommands().length, 1);
   assert.match(playSoundCommands()[0].command, /^playsound bgmjb\.s2 /);
 });
@@ -861,9 +897,10 @@ await test("AC-14: 再生後にメニューを開くと前回の曲ボタンが�
   resetForms();
   pressSequence([]);
   await settle(openMainMenu(player, block, catalog));
-  // 再生中なので「＋ 次に流す曲を予約」と「☆ お気に入りに追加」も並ぶ。
-  assert.equal(formLog[0].buttons.length, 7);
-  assert.equal(formLog[0].buttons[3], "▶ 前回の曲をもう一度再生: 曲A2");
+  // 再生中なので「＋ 次に流す曲を予約」「お気に入りに追加」「次の曲へ」も並び、
+  // 一度でも鳴らしたので「よく鳴っている曲」も出る。
+  assert.equal(formLog[0].buttons.length, 9);
+  assert.equal(formLog[0].buttons[3], "前回の曲をもう一度再生: 曲A2");
 });
 
 await test("前回の曲ボタンはカテゴリ選択を経由せずに再生する (FR-12)", async () => {
@@ -899,13 +936,15 @@ await test("AC-16: カタログから消えた曲は前回の曲ボタンにし�
   resetForms();
   pressSequence([]);
   await settle(openMainMenu(player, block, trimmed));
-  // 曲は落ちたが、まだ鳴っているので予約ボタンは残る（お気に入りへの導線は消える）。
+  // 曲は落ちたが、まだ鳴っているので予約・スキップは残る（お気に入りへの導線は消える）。
   assert.deepEqual(formLog[0].buttons, [
     "ジュークボックスとして再生",
     "個人BGMとして再生",
     "停止",
     "＋ 次に流す曲を予約 §7(0/10)",
-    "⚙ 音量などの設定",
+    "次の曲へ",
+    "よく鳴っている曲",
+    "音量などの設定",
   ]);
 });
 
@@ -929,14 +968,14 @@ await test("停止ボタンで両方の停止コマンドが飛ぶ", async () =>
 await test("戻るボタンでカテゴリ選択からメインメニューに戻れる", async () => {
   const block = setupBlock();
   const player = new FakePlayer("p1");
-  pressSequence(["ジュークボックスとして再生", "← 戻る"]);
+  pressSequence(["ジュークボックスとして再生", "戻る"]);
   await settle(openMainMenu(player, block, uiCatalog()));
   assert.equal(formLog.length, 3);
   assert.deepEqual(formLog[2].buttons, [
     "ジュークボックスとして再生",
     "個人BGMとして再生",
     "停止",
-    "⚙ 音量などの設定",
+    "音量などの設定",
   ]);
 });
 
@@ -1072,11 +1111,11 @@ await test("音量スライダーが 1% 刻みで動く", async () => {
   const block = setupBlock();
   const player = new FakePlayer("p1");
 
-  pressByLabelWithSlider(["⚙ 音量などの設定", "ジュークボックスの音量"], 47);
+  pressByLabelWithSlider(["音量などの設定", "1つずつ変える", "ジュークボックスの音量"], 47);
   await settle(openMainMenu(player, block, fineCatalog()));
 
   assert.equal(settingsModule.getJukeboxVolume(DIM_ID, LOC), 0.47);
-  const slider = formLog.find((f) => f.modal).controls[0];
+  const slider = lastModal().controls[0];
   assert.equal(slider.valueStep, 1, "パックの刻みがそのままスライダーに出る");
 });
 
@@ -1088,10 +1127,11 @@ await test("10% 刻みのパックではスライダーも 10% 刻み", async ()
     ["bgmjb.s1", ...[90, 80, 70, 60, 50, 40, 30, 20, 10].map((p) => `bgmjb.s1.v${p}`)]
   );
 
-  pressByLabelWithSlider(["⚙ 音量などの設定", "ジュークボックスの音量"], 30);
+  // 「（自分だけ）」の行と取り違えないよう、コロンまで込みで指す。
+  pressByLabelWithSlider(["音量などの設定", "1つずつ変える", "ジュークボックスの音量:"], 30);
   await settle(openMainMenu(player, block, catalog));
 
-  assert.equal(formLog.find((f) => f.modal).controls[0].valueStep, 10);
+  assert.equal(lastModal().controls[0].valueStep, 10);
 });
 
 await test("段階が用意されていない古いパックではコマンドの音量引数に落とす", () => {
@@ -1272,17 +1312,18 @@ await test("停止は両方式ぶんを撃つ", () => {
  * 選択し続けると、メニューの行き来が輪になって止まらなくなる）。
  */
 function pressByLabel(sequence) {
-  let index = 0;
+  const state = { index: 0 };
   setFormResponder((form) => {
-    if (index >= sequence.length) {
+    if (isSettingsModal(form)) return replySettingsModal(form, sequence, state);
+    if (state.index >= sequence.length) {
       return { canceled: true, cancelationReason: FormCancelationReason.UserClosed };
     }
-    const wanted = sequence[index];
+    const wanted = sequence[state.index];
     const selection = form.buttons.findIndex((b) => b.label.includes(wanted));
     if (selection < 0) {
       return { canceled: true, cancelationReason: FormCancelationReason.UserClosed };
     }
-    index += 1;
+    state.index += 1;
     return { canceled: false, selection };
   });
 }
@@ -1293,27 +1334,38 @@ await test("設定メニューは現在値をボタンに出す", async () => {
   settingsModule.setJukeboxVolume(DIM_ID, LOC, 0.5);
   settingsModule.setSoloVolume(player, 0.25);
 
-  pressByLabel(["⚙ 音量などの設定"]);
+  // つまみとスイッチは「まとめて変える」画面に入っているので、そちらの初期値を見る。
+  pressBulkSettings();
   await settle(openMainMenu(player, block, uiCatalog()));
 
-  // 行が増えても壊れないよう、位置ではなく内容で確かめる。
-  const labels = formLog[1].buttons.join("\n");
-  for (const expected of [
-    "名前:",
-    "ジュークボックスの音量: 50%",
-    "個人BGMの音量: 25%",
-    "playsound（既定）",
-  ]) {
-    assert.ok(labels.includes(expected), `${expected} が無い: ${labels}`);
-  }
+  const byLabel = (part) => bulkControls().find((c) => c.label.includes(part));
+  assert.equal(byLabel("この台の音量").defaultValue, 50);
+  assert.equal(byLabel("個人BGMの音量").defaultValue, 25);
+  assert.equal(byLabel("個人BGMを playsound").defaultValue, true);
+  // 何も動かさずに送れば何も書かない。
+  assert.ok(
+    player.messages.some((m) => m.includes("変更はありません")),
+    player.messages.join(" / ")
+  );
 });
 
-/** ボタンをラベルで押しつつ、スライダーが出たら指定の値を返す応答器。 */
-function pressByLabelWithSlider(sequence, sliderValue) {
+/**
+ * 設定 →「⚡ まとめて変える」まで進み、**指定した項目だけ**値を差し替えて送信する応答器。
+ *
+ * 触っていない項目は現在値のまま返すので、「変えていないものが書き換わらない」も
+ * 同時に確かめられる（まとめて送る画面で一番怖いのがそこ）。
+ */
+function pressBulkSettings(changes = {}, sequence = ["音量などの設定"]) {
   let index = 0;
   setFormResponder((form) => {
     if (form.controls) {
-      return { canceled: false, formValues: [sliderValue] };
+      const values = form.controls.map((c) => c.defaultValue);
+      for (const [labelPart, value] of Object.entries(changes)) {
+        const at = form.controls.findIndex((c) => c.label.includes(labelPart));
+        assert.ok(at >= 0, `まとめ画面に ${labelPart} が無い: ${form.controls.map((c) => c.label)}`);
+        values[at] = value;
+      }
+      return { canceled: false, formValues: values };
     }
     if (index >= sequence.length) {
       return { canceled: true, cancelationReason: FormCancelationReason.UserClosed };
@@ -1327,14 +1379,103 @@ function pressByLabelWithSlider(sequence, sliderValue) {
   });
 }
 
+/**
+ * 最後に開いたモーダル。設定を開くと必ずスイッチの画面が 1 枚先に出るので、
+ * 半径や音量の単独スライダーを見たいときは「最初」ではなく「最後」を見る。
+ */
+function lastModal() {
+  return [...formLog].reverse().find((f) => f.modal);
+}
+
+/** 直近に開いた設定画面（スイッチ・つまみ・選択）の行。 */
+function bulkControls() {
+  const form = formLog.find((f) => f.modal && f.title && f.title.includes("ボックス: 設定"));
+  return form ? form.controls : [];
+}
+
+/**
+ * 設定画面（スイッチ・つまみ・選択の 1 枚）かどうか。
+ * 半径や名前の単独モーダルと取り違えないよう、移動用の行の有無で見る。
+ */
+function isSettingsModal(form) {
+  return Boolean(form.controls && form.controls.some((c) => c.label === "ほかの設定を開く"));
+}
+
+/**
+ * 設定画面をそのまま送る。ただし手順の次が「ほかの設定を開く」の行き先なら、
+ * それを選んで送る（設定を開くと最初にこの画面が出るため、ボタンの手順を
+ * 書いたテストはここを必ず 1 枚通る）。
+ */
+function replySettingsModal(form, sequence, state) {
+  const values = form.controls.map((c) => c.defaultValue);
+  const at = form.controls.findIndex((c) => c.label === "ほかの設定を開く");
+  const want = sequence[state.index];
+  const pick =
+    want === undefined ? -1 : form.controls[at].items.findIndex((i) => i.includes(want));
+  if (pick > 0) {
+    values[at] = pick;
+    state.index += 1;
+  }
+  return { canceled: false, formValues: values };
+}
+
+/**
+ * 設定画面のドロップダウンで選択肢を 1 つ選んで送る応答器。
+ * ラベルは完全一致で指す（「ループ」と「個人BGMのループ」を取り違えないため）。
+ */
+function pressBulkChoice(label, optionPart, sequence = ["音量などの設定"]) {
+  let index = 0;
+  setFormResponder((form) => {
+    if (form.controls) {
+      const values = form.controls.map((c) => c.defaultValue);
+      const at = form.controls.findIndex((c) => c.label === label);
+      assert.ok(at >= 0, `${label} が無い: ${form.controls.map((c) => c.label)}`);
+      const pick = form.controls[at].items.findIndex((i) => i.includes(optionPart));
+      assert.ok(pick >= 0, `${optionPart} が無い: ${form.controls[at].items}`);
+      values[at] = pick;
+      return { canceled: false, formValues: values };
+    }
+    if (index >= sequence.length) {
+      return { canceled: true, cancelationReason: FormCancelationReason.UserClosed };
+    }
+    const selection = form.buttons.findIndex((b) => b.label.includes(sequence[index]));
+    if (selection < 0) {
+      return { canceled: true, cancelationReason: FormCancelationReason.UserClosed };
+    }
+    index += 1;
+    return { canceled: false, selection };
+  });
+}
+
+/** ボタンをラベルで押しつつ、スライダーが出たら指定の値を返す応答器。 */
+function pressByLabelWithSlider(sequence, sliderValue) {
+  const state = { index: 0 };
+  setFormResponder((form) => {
+    if (isSettingsModal(form)) return replySettingsModal(form, sequence, state);
+    if (form.controls) {
+      return { canceled: false, formValues: [sliderValue] };
+    }
+    if (state.index >= sequence.length) {
+      return { canceled: true, cancelationReason: FormCancelationReason.UserClosed };
+    }
+    const selection = form.buttons.findIndex((b) => b.label.includes(sequence[state.index]));
+    if (selection < 0) {
+      return { canceled: true, cancelationReason: FormCancelationReason.UserClosed };
+    }
+    state.index += 1;
+    return { canceled: false, selection };
+  });
+}
+
 await test("音量はスライダーで変えられる", async () => {
   const block = setupBlock();
   const player = new FakePlayer("p1");
 
-  pressByLabelWithSlider(["⚙ 音量などの設定", "ジュークボックスの音量"], 30);
+  // 「（自分だけ）」の行と取り違えないよう、コロンまで込みで指す。
+  pressByLabelWithSlider(["音量などの設定", "1つずつ変える", "ジュークボックスの音量:"], 30);
   await settle(openMainMenu(player, block, uiCatalog()));
 
-  const modal = formLog.find((f) => f.modal);
+  const modal = lastModal();
   assert.ok(modal, "スライダーが出ること");
   assert.equal(modal.controls[0].type, "slider");
   assert.equal(modal.controls[0].valueStep, 10, "10% 刻み");
@@ -1348,7 +1489,7 @@ await test("個人BGMの音量もスライダーで変えられる", async () =>
   const block = setupBlock();
   const player = new FakePlayer("p1");
 
-  pressByLabelWithSlider(["⚙ 音量などの設定", "個人BGMの音量"], 70);
+  pressByLabelWithSlider(["音量などの設定", "1つずつ変える", "個人BGMの音量"], 70);
   await settle(openMainMenu(player, block, uiCatalog()));
 
   assert.equal(settingsModule.getSoloVolume(player), 0.7);
@@ -1361,7 +1502,7 @@ await test("スライダーが使えない環境ではボタン選択に落ち�
   // server-ui の古い版（位置引数のスライダー）を模す
   breakModalSliders();
   try {
-    pressByLabel(["⚙ 音量などの設定", "ジュークボックスの音量", "50%"]);
+    pressByLabel(["音量などの設定", "ジュークボックスの音量", "50%"]);
     await settle(openMainMenu(player, block, uiCatalog()));
   } finally {
     restoreModalSliders();
@@ -1378,7 +1519,7 @@ await test("個人BGMの鳴らし方を切り替えられる", async () => {
   const block = setupBlock();
   const player = new FakePlayer("p1");
 
-  pressByLabel(["⚙ 音量などの設定", "個人BGMの鳴らし方", "/music"]);
+  pressByLabel(["音量などの設定", "1つずつ変える", "個人BGMの鳴らし方", "/music"]);
   await settle(openMainMenu(player, block, uiCatalog()));
 
   assert.equal(settingsModule.getSoloMode(player), "music", "既定の playsound から切り替わる");
@@ -1390,7 +1531,7 @@ await test("設定画面を閉じてもメニューが開き直され続けな�
   const player = new FakePlayer("p1");
 
   // 設定を開いたあと、次のフォームは閉じる
-  pressByLabel(["⚙ 音量などの設定"]);
+  pressByLabel(["音量などの設定"]);
   await settle(openMainMenu(player, block, uiCatalog()));
 
   assert.ok(formLog.length <= 3, `フォームが開き過ぎ: ${formLog.length} 回`);
@@ -1574,8 +1715,8 @@ await test("ループは一発で選べる（何度も押さなくてよい）",
   const block = setupBlock();
   const player = new FakePlayer("p1");
 
-  // 設定 → ループ → 「常に」を1回ずつ押すだけ。
-  pressByLabel(["⚙ 音量などの設定", "ループ:", "常に"]);
+  // 設定を開いて「ループ」を選んで送るだけ。画面は 1 枚。
+  pressBulkChoice("ループ", "常に");
   await settle(openMainMenu(player, block, uiCatalog()));
 
   assert.equal(settingsModule.getJukeboxLoopMode(DIM_ID, LOC), "on");
@@ -1587,18 +1728,19 @@ await test("ループの選択画面には全部の選択肢と現在値の印�
   const player = new FakePlayer("p1");
   settingsModule.setJukeboxLoopMode(DIM_ID, LOC, "off");
 
-  pressByLabel(["⚙ 音量などの設定", "ループ:"]);
+  pressBulkSettings();
   await settle(openMainMenu(player, block, uiCatalog()));
 
-  const choices = formLog[2].buttons;
-  assert.deepEqual(choices, ["曲ごと", "§a▶ 1回だけ", "常に", "← 戻る"]);
+  const loop = bulkControls().find((c) => c.label === "ループ");
+  assert.deepEqual(loop.items, ["曲ごと", "1回だけ", "常に"]);
+  assert.equal(loop.defaultValue, 1, "現在値が最初から選ばれている");
 });
 
 await test("1回だけも直接選べる", async () => {
   const block = setupBlock();
   const player = new FakePlayer("p1");
 
-  pressByLabel(["⚙ 音量などの設定", "ループ:", "1回だけ"]);
+  pressBulkChoice("ループ", "1回だけ");
   await settle(openMainMenu(player, block, uiCatalog()));
 
   assert.equal(settingsModule.getJukeboxLoopMode(DIM_ID, LOC), "off");
@@ -1608,7 +1750,7 @@ await test("設定メニューで個人BGMのループを切り替えられる",
   const block = setupBlock();
   const player = new FakePlayer("p1");
 
-  pressByLabel(["⚙ 音量などの設定", "個人BGMのループ", "常に"]);
+  pressBulkChoice("個人BGMのループ", "常に");
   await settle(openMainMenu(player, block, uiCatalog()));
 
   assert.equal(settingsModule.getSoloLoopMode(player), "on");
@@ -1663,7 +1805,7 @@ await test("半径はスライダーで 4 刻みに決められる", async () =>
   const block = setupBlock();
   const player = new FakePlayer("p1");
 
-  pressByLabelWithSlider(["⚙ 音量などの設定", "聞こえる範囲"], 44);
+  pressByLabelWithSlider(["音量などの設定", "1つずつ変える", "聞こえる範囲"], 44);
   await settle(openMainMenu(player, block, uiCatalog()));
 
   assert.equal(settingsModule.getJukeboxRadius(DIM_ID, LOC), 44);
@@ -1675,7 +1817,7 @@ await test("スライダーが使えない環境では代表値のボタンに�
   const player = new FakePlayer("p1");
   breakModalSliders();
   try {
-    pressByLabel(["⚙ 音量などの設定", "聞こえる範囲", "32 ブロック"]);
+    pressByLabel(["音量などの設定", "聞こえる範囲", "32 ブロック"]);
     await settle(openMainMenu(player, block, uiCatalog()));
   } finally {
     restoreModalSliders();
@@ -1698,33 +1840,21 @@ await test("代表値以外からでもボタンで切り替えられる", () =>
   assert.equal(next(44), 64, "スライダーで決めた値からは次に大きい代表値へ");
 });
 
-await test("ループなどの選択肢はボタンのまま（スライダーにしない）", async () => {
+await test("ループなどの選択肢はドロップダウン（つまみにしない）", async () => {
   const block = setupBlock();
   const player = new FakePlayer("p1");
 
-  // スライダーが出たら記録する応答器。ループはボタンだけで完結すること。
-  let modalShown = false;
-  let index = 0;
-  const sequence = ["⚙ 音量などの設定", "ループ:", "常に"];
-  setFormResponder((form) => {
-    if (form.controls) {
-      modalShown = true;
-      return { canceled: true, cancelationReason: FormCancelationReason.UserClosed };
-    }
-    if (index >= sequence.length) {
-      return { canceled: true, cancelationReason: FormCancelationReason.UserClosed };
-    }
-    const selection = form.buttons.findIndex((b) => b.label.includes(sequence[index]));
-    if (selection < 0) {
-      return { canceled: true, cancelationReason: FormCancelationReason.UserClosed };
-    }
-    index += 1;
-    return { canceled: false, selection };
-  });
+  pressBulkSettings();
   await settle(openMainMenu(player, block, uiCatalog()));
 
-  assert.equal(modalShown, false, "値の大小に意味が無い選択肢はボタンで選ばせる");
-  assert.equal(settingsModule.getJukeboxLoopMode(DIM_ID, LOC), "on");
+  // 値の大小に意味が無い選択肢はつまみにしない。並びがそのまま選択肢になる。
+  const loop = bulkControls().find((c) => c.label === "ループ");
+  assert.equal(loop.type, "dropdown");
+  assert.deepEqual(loop.items, ["曲ごと", "1回だけ", "常に"]);
+  assert.ok(
+    !bulkControls().some((c) => c.type === "slider" && c.label.includes("ループ")),
+    "ループをつまみにしない"
+  );
 });
 
 group("範囲外へ出た人にも停止を届ける");
@@ -1875,7 +2005,7 @@ await test("連続再生も一発で選べる", async () => {
   const block = setupBlock();
   const player = new FakePlayer("p1");
 
-  pressByLabel(["⚙ 音量などの設定", "連続再生:", "カテゴリからランダム"]);
+  pressBulkChoice("連続再生", "カテゴリからランダム");
   await settle(openMainMenu(player, block, uiCatalog()));
 
   assert.equal(settingsModule.getPlaylistMode(DIM_ID, LOC), "shuffle");
@@ -2055,19 +2185,20 @@ group("ジュークボックスの名前");
 
 /** 入力欄（textField）が出たら指定の文字列を返す応答器。 */
 function pressByLabelWithText(sequence, text) {
-  let index = 0;
+  const state = { index: 0 };
   setFormResponder((form) => {
+    if (isSettingsModal(form)) return replySettingsModal(form, sequence, state);
     if (form.controls) {
       return { canceled: false, formValues: [text] };
     }
-    if (index >= sequence.length) {
+    if (state.index >= sequence.length) {
       return { canceled: true, cancelationReason: FormCancelationReason.UserClosed };
     }
-    const selection = form.buttons.findIndex((b) => b.label.includes(sequence[index]));
+    const selection = form.buttons.findIndex((b) => b.label.includes(sequence[state.index]));
     if (selection < 0) {
       return { canceled: true, cancelationReason: FormCancelationReason.UserClosed };
     }
-    index += 1;
+    state.index += 1;
     return { canceled: false, selection };
   });
 }
@@ -2086,7 +2217,7 @@ await test("設定から名前を付けられる", async () => {
   const block = setupBlock();
   const player = new FakePlayer("p1");
 
-  pressByLabelWithText(["⚙ 音量などの設定", "名前"], "酒場のBGM");
+  pressByLabelWithText(["音量などの設定", "名前"], "酒場のBGM");
   await settle(openMainMenu(player, block, uiCatalog()));
 
   assert.equal(settingsModule.getJukeboxName(DIM_ID, LOC), "酒場のBGM");
@@ -2101,7 +2232,7 @@ await test("空のまま決定すると名前が消える", async () => {
   const player = new FakePlayer("p1");
   settingsModule.setJukeboxName(DIM_ID, LOC, "古い名前");
 
-  pressByLabelWithText(["⚙ 音量などの設定", "名前"], "   ");
+  pressByLabelWithText(["音量などの設定", "名前"], "   ");
   await settle(openMainMenu(player, block, uiCatalog()));
 
   assert.equal(settingsModule.getJukeboxName(DIM_ID, LOC), undefined);
@@ -2123,10 +2254,15 @@ await test("設定ボタンには現在の名前が出る", async () => {
   const player = new FakePlayer("p1");
   settingsModule.setJukeboxName(DIM_ID, LOC, "酒場のBGM");
 
-  pressByLabel(["⚙ 音量などの設定"]);
+  pressBulkSettings();
   await settle(openMainMenu(player, block, uiCatalog()));
 
-  assert.ok(formLog[1].buttons[0].includes("名前: 酒場のBGM"), formLog[1].buttons[0]);
+  // 行の順番が変わっても壊れないよう、位置ではなく内容で確かめる。
+  const targets = bulkControls().find((c) => c.label === "ほかの設定を開く").items;
+  assert.ok(
+    targets.some((i) => i.includes("名前: 酒場のBGM")),
+    targets.join(" / ")
+  );
 });
 
 await test("入力欄を開けなければコマンドの逃げ道を案内する", async () => {
@@ -2134,7 +2270,7 @@ await test("入力欄を開けなければコマンドの逃げ道を案内す�
   const player = new FakePlayer("p1");
 
   let index = 0;
-  const sequence = ["⚙ 音量などの設定", "名前"];
+  const sequence = ["音量などの設定", "名前"];
   setFormResponder((form) => {
     if (form.controls) throw new Error("form unavailable");
     if (index >= sequence.length) {
@@ -2378,13 +2514,30 @@ await test("未リンクでも個人BGMは再生できる", async () => {
 await test("未リンクの設定画面にジュークボックスの音量は出ない", async () => {
   const player = playerWithRemote();
 
-  pressByLabel(["⚙ 音量などの設定"]);
+  pressBulkSettings();
   await settle(openRemoteMenu(player, uiCatalog()));
 
-  const settings = formLog[1];
-  assert.ok(!settings.buttons.some((b) => b.includes("ジュークボックスの音量")));
-  assert.ok(!settings.buttons.some((b) => b.includes("名前:")));
-  assert.ok(settings.buttons.some((b) => b.includes("個人BGMの音量")));
+  const targets = bulkControls().find((c) => c.label === "ほかの設定を開く").items;
+  assert.ok(!targets.some((i) => i.includes("名前")), targets.join(" / "));
+
+  // **並びがずれると、台の設定に自分の音量が書き込まれる。** まとめ画面は値を
+  // 「並び順の配列」で受け取るので、台の行が消えたときに確実に消えていることが要る。
+  const labels = bulkControls().map((c) => c.label);
+  assert.ok(labels.length > 0, "まとめ画面が開いていない");
+  for (const blockOnly of ["この台の音量", "聞こえる範囲", "レッドストーン", "曲間の間"]) {
+    assert.ok(!labels.some((l) => l.includes(blockOnly)), `${blockOnly} が出ている: ${labels}`);
+  }
+  assert.ok(labels.some((l) => l.includes("個人BGMの音量")));
+});
+
+await test("未リンクでも「自分だけ」の音量は出る", async () => {
+  const player = playerWithRemote();
+
+  pressBulkSettings();
+  await settle(openRemoteMenu(player, uiCatalog()));
+
+  // どの台の音にも掛かる本人の設定なので、台を 1 つも登録していなくても要る。
+  assert.ok(bulkControls().some((c) => c.label.includes("ジュークボックスの音量・自分だけ")));
 });
 
 await test("リンク済みならリモコンの設定からブロックの音量も変えられる", async () => {
@@ -2392,7 +2545,8 @@ await test("リンク済みならリモコンの設定からブロックの音�
   const player = playerWithRemote();
   linkTo(player);
 
-  pressByLabelWithSlider(["⚙ 音量などの設定", "ジュークボックスの音量"], 30);
+  // 「（自分だけ）」の行と取り違えないよう、コロンまで込みで指す。
+  pressByLabelWithSlider(["音量などの設定", "1つずつ変える", "ジュークボックスの音量:"], 30);
   await settle(openRemoteMenu(player, uiCatalog()));
 
   assert.equal(settingsModule.getJukeboxVolume(DIM_ID, LOC), 0.3);
@@ -2401,7 +2555,7 @@ await test("リンク済みならリモコンの設定からブロックの音�
 await test("戻るボタンでリモコンのメニューに戻る", async () => {
   const player = playerWithRemote();
 
-  pressByLabel(["個人BGMを再生", "← 戻る"]);
+  pressByLabel(["個人BGMを再生", "戻る"]);
   await settle(openRemoteMenu(player, uiCatalog()));
 
   assert.equal(formLog.length, 3);
@@ -2453,7 +2607,7 @@ await test("リモコン経由でも名前を変えられる", async () => {
   const player = playerWithRemote();
   linkTo(player);
 
-  pressByLabelWithText(["⚙ 音量などの設定", "名前"], "遠くの酒場");
+  pressByLabelWithText(["音量などの設定", "名前"], "遠くの酒場");
   await settle(openRemoteMenu(player, uiCatalog()));
 
   assert.equal(settingsModule.getJukeboxName(DIM_ID, LOC), "遠くの酒場");
@@ -2499,7 +2653,7 @@ await test("操作する台を選び直せる", async () => {
   linkTo(player, LOC);
   linkTo(player, OTHER_LOC); // こちらが操作対象
 
-  pressByLabel(["⇄ 操作する台を選ぶ", "10, 64, -3"]);
+  pressByLabel(["操作する台を選ぶ", "10, 64, -3"]);
   await settle(openRemoteMenu(player, uiCatalog()));
 
   assert.deepEqual(remoteModule.getRemoteLink(player).location, { x: 10, y: 64, z: -3 });
@@ -2544,6 +2698,7 @@ group("リモコンのイベント配線 (main.js)");
 // main.js は読み込んだ時点でイベントを購読する。ここまでのテストが
 // 二重に反応しないよう、購読はこのグループに入ってから行う。
 const mainModule = await import("../../addon/BgmJukeboxBP/scripts/main.js");
+resetMainPollState = mainModule.resetPollStateForTesting;
 
 /** system.run で次ティックへ回された処理を消化する。 */
 async function flush(ticks = 6) {
@@ -2738,6 +2893,19 @@ await test("信号が入りっぱなしでも鳴らし直さない", async () =>
   mainModule.pollRedstone();
 
   assert.equal(playSoundCommands().length, 1, "立ち上がりの1回だけ");
+});
+
+await test("最初から信号が入っていても、いきなり鳴り出さない", async () => {
+  const block = setupBlock();
+  await rememberSong();
+  settingsModule.setRedstoneEnabled(DIM_ID, LOC, true);
+  // ワールドを読み込み直した直後は、既にレバーが入っている台がありうる。
+  // 初回の巡回を「立ち上がり」と読むと、触っていないのに一斉に鳴り出す。
+  block.dimension.setRedstonePower({ x: 11, y: 64, z: -3 }, 15);
+
+  mainModule.pollRedstone();
+
+  assert.equal(playSoundCommands().length, 0);
 });
 
 await test("一度も再生していないブロックは信号が来ても鳴らない", async () => {
@@ -3027,7 +3195,7 @@ await test("設定から予約を取り除ける", async () => {
   const player = new FakePlayer("p1");
   settingsModule.setQueueSongIds(DIM_ID, LOC, ["a1", "a2"]);
 
-  pressByLabel(["⚙ 音量などの設定", "予約待ちの曲を編集", "1. 曲A1"]);
+  pressByLabel(["音量などの設定", "予約待ちの曲を編集", "1. 曲A1"]);
   await settle(openMainMenu(player, block, uiCatalog()));
 
   assert.deepEqual(settingsModule.getQueueSongIds(DIM_ID, LOC), ["a2"]);
@@ -3266,6 +3434,1638 @@ await test("ブロックを壊すと進行中の投票も消える", async () =>
     block: { location: LOC },
   });
   assert.equal(votingModule.isVotingOpen(DIM_ID, LOC), false);
+});
+
+// --- 人ごとの発音・スピーカー・時刻天候・演出 --------------------------------------
+
+group("人ごとの発音とスピーカー");
+
+const memoryModule = await import("../../addon/BgmJukeboxBP/scripts/memory.js");
+const SPEAKER_LOC = { x: 40, y: 64, z: -3 };
+
+/** 音量段階つきの曲。人ごとに違うイベント名が選ばれることを見るのに要る。 */
+function leveledCatalog() {
+  return makeCatalog(
+    [
+      {
+        id: "c",
+        display_name: "カテゴリ",
+        songs: [
+          song({ id: "s1", display_name: "曲1" }),
+          song({ id: "s2", display_name: "曲2", sound_event: "bgmjb.s2" }),
+        ],
+      },
+    ],
+    ["bgmjb.s1", "bgmjb.s1.v50", "bgmjb.s2"]
+  );
+}
+
+function placePlayer(dimension, id, location) {
+  return dimension.addPlayer(new FakePlayer(id), location);
+}
+
+await test("範囲内に人がいると、一括ではなく人ごとに撃つ", () => {
+  const block = setupBlock();
+  const catalog = leveledCatalog();
+  placePlayer(block.dimension, "p1", { x: 11, y: 64, z: -3 });
+  commandLog.length = 0;
+
+  requestJukeboxPlay(block, catalog.categories[0].songs[0]);
+
+  const plays = playSoundCommands();
+  assert.equal(plays.length, 1, commandLog.map((e) => e.command).join(" / "));
+  assert.equal(plays[0].target, "player:p1", "本人のコンテキストで撃つ");
+  assert.match(plays[0].command, /^playsound bgmjb\.s1 @s 10\.5 64\.5 -2\.5 /);
+});
+
+await test("自分だけ音量を下げた人には別の音量段階で鳴る", () => {
+  const block = setupBlock();
+  const catalog = leveledCatalog();
+  const loud = placePlayer(block.dimension, "loud", { x: 11, y: 64, z: -3 });
+  const quiet = placePlayer(block.dimension, "quiet", { x: 12, y: 64, z: -3 });
+  settingsModule.setPlayerJukeboxVolume(quiet, 0.5);
+  commandLog.length = 0;
+
+  requestJukeboxPlay(block, catalog.categories[0].songs[0]);
+
+  const byTarget = new Map(playSoundCommands().map((e) => [e.target, e.command]));
+  assert.match(byTarget.get(`player:${loud.id}`), /^playsound bgmjb\.s1 @s /);
+  assert.match(byTarget.get(`player:${quiet.id}`), /^playsound bgmjb\.s1\.v50 @s /);
+});
+
+await test("自分だけ 0% にした人には鳴らず、他の人には鳴る", () => {
+  const block = setupBlock();
+  const catalog = leveledCatalog();
+  placePlayer(block.dimension, "hearing", { x: 11, y: 64, z: -3 });
+  const muted = placePlayer(block.dimension, "muted", { x: 12, y: 64, z: -3 });
+  settingsModule.setPlayerJukeboxVolume(muted, 0);
+  commandLog.length = 0;
+
+  requestJukeboxPlay(block, catalog.categories[0].songs[0]);
+
+  const targets = playSoundCommands().map((e) => e.target);
+  assert.deepEqual(targets, ["player:hearing"]);
+});
+
+await test("止めるときは人ごとに、その人へ撃った名前で止める", () => {
+  const block = setupBlock();
+  const catalog = leveledCatalog();
+  placePlayer(block.dimension, "loud", { x: 11, y: 64, z: -3 });
+  const quiet = placePlayer(block.dimension, "quiet", { x: 12, y: 64, z: -3 });
+  settingsModule.setPlayerJukeboxVolume(quiet, 0.5);
+  requestJukeboxPlay(block, catalog.categories[0].songs[0]);
+  commandLog.length = 0;
+
+  stopJukeboxModule.stopJukebox(block.dimension, LOC);
+
+  const stops = commandLog.filter((e) => e.command.startsWith("stopsound"));
+  assert.ok(
+    stops.some((e) => e.target === "player:quiet" && e.command.endsWith("bgmjb.s1.v50")),
+    "素の名前で撃つと、下げていた人の音が止まらない: " + stops.map((e) => e.command).join(" / ")
+  );
+  assert.ok(stops.some((e) => e.target === "player:loud" && e.command.endsWith("bgmjb.s1")));
+});
+
+await test("スピーカーに繋ぐと、近いほうの座標から鳴る", () => {
+  const block = setupBlock();
+  const dimension = block.dimension;
+  dimension.setBlockType(SPEAKER_LOC, "bgmjb:bgm_speaker");
+  memoryModule.setSpeakerLink(DIM_ID, SPEAKER_LOC, `${DIM_ID}|10|64|-3`);
+  settingsModule.setJukeboxRadius(DIM_ID, LOC, 64);
+
+  const near = placePlayer(dimension, "near", { x: 11, y: 64, z: -3 });
+  const far = placePlayer(dimension, "far", { x: 41, y: 64, z: -3 });
+  commandLog.length = 0;
+
+  requestJukeboxPlay(block, leveledCatalog().categories[0].songs[0]);
+
+  const byTarget = new Map(playSoundCommands().map((e) => [e.target, e.command]));
+  assert.match(byTarget.get(`player:${near.id}`), / @s 10\.5 64\.5 -2\.5 /, "本体から");
+  assert.match(byTarget.get(`player:${far.id}`), / @s 40\.5 64\.5 -2\.5 /, "スピーカーから");
+});
+
+await test("別ディメンションのスピーカーは混ざらない", () => {
+  const block = setupBlock();
+  memoryModule.setSpeakerLink("minecraft:nether", SPEAKER_LOC, `${DIM_ID}|10|64|-3`);
+  settingsModule.setJukeboxRadius(DIM_ID, LOC, 64);
+  const player = placePlayer(block.dimension, "p1", { x: 41, y: 64, z: -3 });
+  commandLog.length = 0;
+
+  requestJukeboxPlay(block, leveledCatalog().categories[0].songs[0]);
+
+  const command = playSoundCommands().find((e) => e.target === `player:${player.id}`).command;
+  assert.match(command, / @s 10\.5 64\.5 -2\.5 /, "ネザーのスピーカーの座標から鳴ってはいけない");
+});
+
+await test("鳴っている最中にスピーカーを壊すと、そこの音符も音も止まる", () => {
+  const block = setupBlock();
+  const dimension = block.dimension;
+  dimension.setBlockType(SPEAKER_LOC, "bgmjb:bgm_speaker");
+  memoryModule.setSpeakerLink(DIM_ID, SPEAKER_LOC, `${DIM_ID}|10|64|-3`);
+  settingsModule.setJukeboxRadius(DIM_ID, LOC, 64);
+
+  const near = placePlayer(dimension, "near", { x: 11, y: 64, z: -3 });
+  const far = placePlayer(dimension, "far", { x: 41, y: 64, z: -3 });
+  requestJukeboxPlay(block, leveledCatalog().categories[0].songs[0]);
+
+  // 壊す（破壊イベントの後始末と同じ）。
+  dimension.setBlockType(SPEAKER_LOC, "minecraft:air");
+  memoryModule.clearSpeakerMemory(DIM_ID, SPEAKER_LOC);
+  particleLog.length = 0;
+  commandLog.length = 0;
+
+  advanceTicks(20); // 見張りの間隔
+
+  assert.ok(
+    !particleLog.some((p) => p.location.x === 40.5),
+    "壊したスピーカーの位置に音符が出続けている"
+  );
+  const stops = commandLog.filter((e) => e.command.startsWith("stopsound"));
+  assert.ok(
+    stops.some((e) => e.target === `player:${far.id}`),
+    "スピーカーから聞いていた人の音が止まっていない"
+  );
+  assert.ok(
+    !stops.some((e) => e.target === `player:${near.id}`),
+    "本体から聞いている人まで黙らせてはいけない"
+  );
+});
+
+await test("スピーカーを壊しても、ジュークボックスの記録は消えない", () => {
+  memoryModule.setSpeakerLink(DIM_ID, SPEAKER_LOC, `${DIM_ID}|10|64|-3`);
+  settingsModule.setJukeboxVolume(DIM_ID, LOC, 0.5);
+
+  memoryModule.clearSpeakerMemory(DIM_ID, SPEAKER_LOC);
+
+  assert.equal(memoryModule.getSpeakerLink(DIM_ID, SPEAKER_LOC), undefined);
+  assert.equal(settingsModule.getJukeboxVolume(DIM_ID, LOC), 0.5, "台の設定を巻き込まない");
+});
+
+await test("スピーカーの記録はジュークボックスの掃除で消されない", () => {
+  memoryModule.setSpeakerLink(DIM_ID, SPEAKER_LOC, `${DIM_ID}|10|64|-3`);
+  settingsModule.setJukeboxVolume(DIM_ID, LOC, 0.5);
+
+  // 「どの座標にもジュークボックスが無い」状況で掃除を回す。
+  memoryModule.sweepOrphanedJukeboxMemory(() => false, Number.MAX_SAFE_INTEGER);
+
+  assert.equal(
+    memoryModule.getSpeakerLink(DIM_ID, SPEAKER_LOC),
+    `${DIM_ID}|10|64|-3`,
+    "スピーカーの座標をジュークボックス用の一覧に混ぜると、ここで消える"
+  );
+});
+
+await test("エリアBGM は距離減衰なしで鳴らし、止める名前もそちらで覚える", async () => {
+  const block = setupBlock();
+  const catalog = makeCatalog(
+    [
+      {
+        id: "c",
+        display_name: "カテゴリ",
+        songs: [song({ id: "s1", solo_sound_event: "bgmjb.s1.solo" })],
+      },
+    ],
+    ["bgmjb.s1", "bgmjb.s1.solo"]
+  );
+  settingsModule.setSensorMode(DIM_ID, LOC, "area");
+  placePlayer(block.dimension, "p1", { x: 11, y: 64, z: -3 });
+  commandLog.length = 0;
+
+  requestJukeboxPlay(block, catalog.categories[0].songs[0]);
+
+  const played = playSoundCommands()[0];
+  assert.equal(played.target, "player:p1");
+  // 最後の minimumVolume が音量と同値だと距離減衰が掛からない。
+  assert.match(played.command, /^playsound bgmjb\.s1\.solo @s ~ ~ ~ 1\.0 1\.0 1\.0$/);
+
+  const memory = await import("../../addon/BgmJukeboxBP/scripts/memory.js");
+  assert.equal(
+    memory.getJukeboxLastSoundEvent(DIM_ID, LOC),
+    "bgmjb.s1.solo",
+    "位置ありの名前を覚えると、再読み込み後に止められない"
+  );
+});
+
+await test("getPlayers が使えない環境では従来どおり一括で撃つ", () => {
+  const block = setupBlock();
+  const dimension = block.dimension;
+  const original = dimension.getPlayers;
+  dimension.getPlayers = undefined;
+  commandLog.length = 0;
+  try {
+    requestJukeboxPlay(block, leveledCatalog().categories[0].songs[0]);
+  } finally {
+    dimension.getPlayers = original;
+  }
+
+  const plays = playSoundCommands();
+  assert.equal(plays.length, 1);
+  assert.equal(plays[0].target, `dimension:${DIM_ID}`);
+  assert.match(plays[0].command, /^playsound bgmjb\.s1 @a\[/);
+});
+
+group("時刻・天候で曲を変える");
+
+await test("天気は時刻より優先される", () => {
+  assert.equal(playbackModule.conditionFor(6000, false), "day");
+  assert.equal(playbackModule.conditionFor(14000, false), "night");
+  assert.equal(playbackModule.conditionFor(14000, true), "rain", "雨の夜は「雨」");
+  assert.equal(playbackModule.conditionFor(6000, true), "rain");
+});
+
+await test("時刻が取れない環境では条件なしとして扱う", () => {
+  assert.equal(playbackModule.conditionFor(undefined, false), undefined);
+  // 天気だけ取れるなら、それは使える。
+  assert.equal(playbackModule.conditionFor(undefined, true), "rain");
+});
+
+await test("曲の切れ目で、その時刻に割り当てた曲へ切り替わる", () => {
+  const block = setupBlock();
+  const catalog = leveledCatalog();
+  playbackModule.setCatalog(catalog);
+  settingsModule.setConditionSong(DIM_ID, LOC, "night", "s2");
+
+  world.setTimeOfDay(6000); // 昼のうちに鳴らし始める
+  requestJukeboxPlay(block, catalog.categories[0].songs[0]); // 10 秒 = 200 ティック
+  assert.equal(getActiveSongId(DIM_ID, LOC), "s1");
+
+  world.setTimeOfDay(14000); // 夜になった
+  advanceTicks(201);
+
+  assert.equal(getActiveSongId(DIM_ID, LOC), "s2", "切れ目で夜の曲へ移る");
+});
+
+await test("鳴っている曲は途中で切り替えない", () => {
+  const block = setupBlock();
+  const catalog = leveledCatalog();
+  playbackModule.setCatalog(catalog);
+  settingsModule.setConditionSong(DIM_ID, LOC, "night", "s2");
+
+  world.setTimeOfDay(6000);
+  requestJukeboxPlay(block, catalog.categories[0].songs[0]);
+  world.setTimeOfDay(14000);
+  advanceTicks(100); // まだ曲の途中
+
+  assert.equal(getActiveSongId(DIM_ID, LOC), "s1", "夜になった瞬間に切ると「勝手に止まった」に見える");
+});
+
+await test("条件の曲が今の曲と同じなら、連続再生に奪われない", () => {
+  const block = setupBlock();
+  const catalog = leveledCatalog();
+  playbackModule.setCatalog(catalog);
+  settingsModule.setConditionSong(DIM_ID, LOC, "day", "s1");
+  settingsModule.setPlaylistMode(DIM_ID, LOC, "sequence");
+  settingsModule.setJukeboxLoopMode(DIM_ID, LOC, "on");
+
+  world.setTimeOfDay(6000);
+  requestJukeboxPlay(block, catalog.categories[0].songs[0], undefined, catalog.categories[0].songs);
+  advanceTicks(201);
+
+  assert.equal(getActiveSongId(DIM_ID, LOC), "s1", "昼はこの曲、と決めた台が勝手に次の曲へ進む");
+});
+
+await test("割り当てた曲がパックから消えていたら、従来どおりの動きに落ちる", () => {
+  const block = setupBlock();
+  const catalog = leveledCatalog();
+  playbackModule.setCatalog(catalog);
+  settingsModule.setConditionSong(DIM_ID, LOC, "day", "存在しない曲");
+  settingsModule.setJukeboxLoopMode(DIM_ID, LOC, "on");
+
+  world.setTimeOfDay(6000);
+  requestJukeboxPlay(block, catalog.categories[0].songs[0]);
+  advanceTicks(201);
+
+  assert.equal(getActiveSongId(DIM_ID, LOC), "s1", "ループ設定どおりに鳴り続ける");
+});
+
+await test("条件は1つのキーにまとめて持ち、消すと消える", () => {
+  settingsModule.setConditionSong(DIM_ID, LOC, "day", "s1");
+  settingsModule.setConditionSong(DIM_ID, LOC, "night", "s2");
+  assert.deepEqual(settingsModule.getConditionSongs(DIM_ID, LOC), { day: "s1", night: "s2" });
+
+  settingsModule.setConditionSong(DIM_ID, LOC, "day", undefined);
+  assert.deepEqual(settingsModule.getConditionSongs(DIM_ID, LOC), { night: "s2" });
+
+  settingsModule.setConditionSong(DIM_ID, LOC, "night", undefined);
+  assert.equal(settingsModule.hasConditionSongs(DIM_ID, LOC), false);
+  // 既定に戻したらキーごと消えている（動的プロパティを太らせない規則）。
+  assert.equal(
+    world.getDynamicPropertyIds().some((id) => id.startsWith("bgmjb:cond|")),
+    false
+  );
+});
+
+group("演出（音符パーティクル）");
+
+await test("鳴っているあいだ音符が出る", () => {
+  const block = setupBlock();
+  requestJukeboxPlay(block, leveledCatalog().categories[0].songs[0]);
+  particleLog.length = 0;
+
+  advanceTicks(20); // 見張りの間隔
+
+  assert.ok(
+    particleLog.some((p) => p.id === "minecraft:note_particle"),
+    "音符が出ていない"
+  );
+});
+
+await test("「出さない」にすると出ない", () => {
+  const block = setupBlock();
+  settingsModule.setParticleEnabled(DIM_ID, LOC, false);
+  requestJukeboxPlay(block, leveledCatalog().categories[0].songs[0]);
+  particleLog.length = 0;
+
+  advanceTicks(20);
+
+  assert.equal(particleLog.length, 0);
+});
+
+await test("パーティクルが出せない環境でも再生は続く", () => {
+  const block = setupBlock();
+  block.dimension.breakParticles(true);
+  requestJukeboxPlay(block, leveledCatalog().categories[0].songs[0]);
+
+  advanceTicks(20);
+
+  assert.equal(getActiveSongId(DIM_ID, LOC), "s1", "演出の失敗で音を巻き込んではいけない");
+});
+
+// --- 人が近づいたら鳴らす（main.js の巡回） ----------------------------------------
+
+group("人が近づいたら鳴らす");
+
+/** 感知の巡回が見るのは「記録のあるブロック」なので、前回の曲を入れておく。 */
+async function sensorBlock(mode = "near") {
+  const block = setupBlock();
+  const s = await rememberSong();
+  settingsModule.setSensorMode(DIM_ID, LOC, mode);
+  return { block, song: s };
+}
+
+await test("感知は既定で無効", async () => {
+  const { block } = await sensorBlock("off");
+  placePlayer(block.dimension, "sensor-off", { x: 11, y: 64, z: -3 });
+
+  mainModule.pollSensors();
+  mainModule.pollSensors();
+
+  assert.equal(playSoundCommands().length, 0, "設置しただけで人影に反応してはいけない");
+});
+
+await test("人が入ると前回の曲が鳴り、離れると止まる", async () => {
+  const { block, song: s } = await sensorBlock();
+  const dimension = block.dimension;
+
+  // 初回は今の状態を覚えるだけ。いきなり鳴らさない（レッドストーンと同じ作法）。
+  mainModule.pollSensors();
+  assert.equal(playSoundCommands().length, 0);
+
+  const player = placePlayer(dimension, "sensor-in", { x: 11, y: 64, z: -3 });
+  mainModule.pollSensors();
+  assert.equal(playSoundCommands().length, 1);
+  assert.match(playSoundCommands()[0].command, new RegExp(`playsound ${s.sound_event} `));
+
+  commandLog.length = 0;
+  dimension.removePlayer(player);
+  mainModule.pollSensors();
+  assert.ok(
+    commandLog.some((e) => e.command.startsWith("stopsound")),
+    commandLog.map((e) => e.command).join(" / ")
+  );
+});
+
+await test("最初から人が中に居ても、いきなり鳴り出さない", async () => {
+  const { block } = await sensorBlock();
+  // ワールドを読み込み直した直後やスクリプト再起動直後は、既に人が範囲内に居る。
+  // そこで初回の巡回をそのまま「入ってきた」と読むと、何もしていないのに
+  // 全員の耳元で曲が鳴り出す。
+  placePlayer(block.dimension, "sensor-already", { x: 11, y: 64, z: -3 });
+
+  mainModule.pollSensors();
+
+  assert.equal(playSoundCommands().length, 0);
+});
+
+await test("人が居続けても鳴らし直さない", async () => {
+  const { block } = await sensorBlock();
+  mainModule.pollSensors();
+  placePlayer(block.dimension, "sensor-stay", { x: 11, y: 64, z: -3 });
+
+  mainModule.pollSensors();
+  mainModule.pollSensors();
+  mainModule.pollSensors();
+
+  assert.equal(playSoundCommands().length, 1, "入ってきた瞬間の1回だけ");
+});
+
+await test("一度も再生していない台は人が来ても鳴らない", () => {
+  setupBlock();
+  settingsModule.setSensorMode(DIM_ID, LOC, "near"); // 前回の曲は無い
+  placePlayer(world.getDimension(DIM_ID), "sensor-nosong", { x: 11, y: 64, z: -3 });
+
+  mainModule.pollSensors();
+  mainModule.pollSensors();
+
+  assert.equal(playSoundCommands().length, 0);
+});
+
+await test("「最後まで鳴らす」なら離れても即座には止めない", async () => {
+  const { block } = await sensorBlock();
+  const dimension = block.dimension;
+  settingsModule.setRedstoneFinishEnabled(DIM_ID, LOC, true);
+
+  mainModule.pollSensors();
+  const player = placePlayer(dimension, "sensor-finish", { x: 11, y: 64, z: -3 });
+  mainModule.pollSensors();
+  commandLog.length = 0;
+
+  dimension.removePlayer(player);
+  mainModule.pollSensors();
+
+  assert.equal(
+    commandLog.filter((e) => e.command.startsWith("stopsound")).length,
+    0,
+    "レッドストーンと同じ設定を人の出入りにも効かせる"
+  );
+  assert.ok(getActiveSongId(DIM_ID, LOC) !== undefined, "曲はまだ鳴っている");
+});
+
+await test("チャンクが読み込まれていない台は判定しない", async () => {
+  const { block } = await sensorBlock();
+  placePlayer(block.dimension, "sensor-unloaded", { x: 11, y: 64, z: -3 });
+  mainModule.pollSensors();
+  commandLog.length = 0;
+
+  block.dimension.markUnloaded(LOC);
+  mainModule.pollSensors();
+  block.dimension.markLoaded(LOC);
+
+  assert.equal(playSoundCommands().length, 0, "読み込まれていないだけで鳴らしてはいけない");
+});
+
+// --- BGMディスク ----------------------------------------------------------------
+
+group("BGMディスク");
+
+const discModule = await import("../../addon/BgmJukeboxBP/scripts/disc.js");
+
+function playerWithDisc(id, lore = []) {
+  const player = new FakePlayer(id);
+  player.setHeldItem(new FakeItemStack(ITEM_DISC_ID, lore));
+  return player;
+}
+
+await test("鳴っている曲を空のディスクに焼ける", async () => {
+  const block = setupBlock();
+  const s = await rememberSong();
+  const player = playerWithDisc("disc-burn");
+
+  const ev = interactEvent(block, player, ITEM_DISC_ID);
+  world.beforeEvents.playerInteractWithBlock.emit(ev);
+  assert.equal(ev.cancel, true, "手持ちを置いてしまわない");
+  await flush();
+
+  assert.equal(discModule.getHeldDiscSongId(player), s.id, player.messages.join(" / "));
+});
+
+await test("曲入りのディスクでジュークボックスを右クリックするとその曲が鳴る", async () => {
+  const block = setupBlock();
+  const s = sampleSong();
+  const player = playerWithDisc("disc-play", discModule.buildDiscLore(s.id, s.display_name));
+  commandLog.length = 0;
+
+  world.beforeEvents.playerInteractWithBlock.emit(interactEvent(block, player, ITEM_DISC_ID));
+  await flush();
+
+  assert.equal(playSoundCommands().length, 1, commandLog.map((e) => e.command).join(" / "));
+  assert.match(playSoundCommands()[0].command, new RegExp(`playsound ${s.sound_event}`));
+});
+
+await test("空中で使うと個人BGMとして自分だけに鳴る", async () => {
+  const s = sampleSong();
+  const player = playerWithDisc("disc-air", discModule.buildDiscLore(s.id, s.display_name));
+  commandLog.length = 0;
+
+  world.afterEvents.itemUse.emit({ itemStack: { typeId: ITEM_DISC_ID }, source: player });
+  await flush();
+
+  assert.ok(
+    commandLog.some((e) => e.target === "player:disc-air" && e.command.startsWith("playsound")),
+    commandLog.map((e) => `${e.target} ${e.command}`).join(" / ")
+  );
+});
+
+await test("しゃがんで空中で使うと曲が消えて空に戻る", async () => {
+  const s = sampleSong();
+  const player = playerWithDisc("disc-clear", discModule.buildDiscLore(s.id, s.display_name));
+  player.isSneaking = true;
+
+  world.afterEvents.itemUse.emit({ itemStack: { typeId: ITEM_DISC_ID }, source: player });
+  await flush();
+
+  assert.equal(discModule.getHeldDiscSongId(player), undefined);
+});
+
+await test("一度も再生していない台では焼くものが無いと案内する", async () => {
+  const block = setupBlock();
+  const player = playerWithDisc("disc-empty");
+
+  world.beforeEvents.playerInteractWithBlock.emit(interactEvent(block, player, ITEM_DISC_ID));
+  await flush();
+
+  assert.equal(discModule.getHeldDiscSongId(player), undefined);
+  assert.ok(player.messages.length > 0, "黙って何も起きないのが一番困る");
+});
+
+// --- 見た目とスピーカーの画面 -------------------------------------------------------
+
+group("見た目とスピーカーの画面");
+
+await test("見た目を選ぶとブロック状態が変わる", async () => {
+  const block = setupBlock();
+  const player = new FakePlayer("style-1");
+
+  pressBulkChoice("見た目", "黒");
+  await settle(openMainMenu(player, block, uiCatalog()));
+
+  assert.equal(block.dimension.getBlock(LOC).permutation.getState("bgmjb:style"), 1);
+});
+
+await test("見た目を変えられない環境では黙って戻らず知らせる", async () => {
+  const block = setupBlock();
+  block.throwOnSetPermutation = true;
+  const player = new FakePlayer("style-fail");
+
+  pressBulkChoice("見た目", "黒");
+  await settle(openMainMenu(player, block, uiCatalog()));
+
+  assert.ok(
+    player.messages.some((m) => m.includes("見た目")),
+    player.messages.join(" / ")
+  );
+});
+
+await test("スピーカーの画面に繋ぎ先が出て、解除できる", async () => {
+  setupBlock();
+  const dimension = world.getDimension(DIM_ID);
+  dimension.setBlockType(SPEAKER_LOC, BLOCK_SPEAKER_ID);
+  memoryModule.setSpeakerLink(DIM_ID, SPEAKER_LOC, `${DIM_ID}|10|64|-3`);
+  const player = new FakePlayer("speaker-1");
+
+  pressSequence(["リンクを解除"]);
+  await settle(openSpeakerMenu(player, dimension, SPEAKER_LOC, uiCatalog()));
+
+  assert.equal(memoryModule.getSpeakerLink(DIM_ID, SPEAKER_LOC), undefined);
+});
+
+await test("繋がっていないスピーカーには繋ぎ方が出る", async () => {
+  const dimension = world.getDimension(DIM_ID);
+  dimension.setBlockType(SPEAKER_LOC, BLOCK_SPEAKER_ID);
+  const player = new FakePlayer("speaker-2");
+
+  pressSequence([]); // そのまま閉じる
+  await settle(openSpeakerMenu(player, dimension, SPEAKER_LOC, uiCatalog()));
+
+  assert.ok(formLog[0].body.includes("リモコン"), formLog[0].body);
+  assert.ok(!formLog[0].buttons.some((b) => b.includes("解除")));
+});
+
+await test("聞こえる範囲を変えると、その広さがパーティクルで出る", async () => {
+  const block = setupBlock();
+  const player = new FakePlayer("radius-preview");
+  particleLog.length = 0;
+
+  pressByLabelWithSlider(["音量などの設定", "1つずつ変える", "聞こえる範囲"], 32);
+  await settle(openMainMenu(player, block, uiCatalog()));
+
+  const ring = particleLog.filter((p) => p.id === "minecraft:villager_happy");
+  assert.ok(ring.length > 0, "置いてから聴いて確かめるしかない状態を無くすための表示");
+  // ブロック中心からちょうど半径ぶん離れたところに出ていること。
+  const distance = Math.hypot(ring[0].location.x - 10.5, ring[0].location.z - -2.5);
+  assert.ok(Math.abs(distance - 32) < 0.5, `半径 32 の円周に出ていない: ${distance}`);
+});
+
+// --- エリア標・拡声器（鳴る範囲） ---------------------------------------------------
+
+group("エリア標と拡声器");
+
+const JUKEBOX_KEY = `${DIM_ID}|10|64|-3`;
+
+/** エリア標を置いて台に繋ぐ。 */
+function placeMarker(dimension, location) {
+  dimension.setBlockType(location, BLOCK_AREA_ID);
+  memoryModule.setBlockLink(DP_AREA_LINK_PREFIX, dimension.id, location, JUKEBOX_KEY);
+}
+
+const areaSong = () =>
+  makeCatalog(
+    [
+      {
+        id: "c",
+        display_name: "カテゴリ",
+        songs: [song({ id: "s1", solo_sound_event: "bgmjb.s1.solo" })],
+      },
+    ],
+    ["bgmjb.s1", "bgmjb.s1.solo"]
+  ).categories[0].songs[0];
+
+await test("エリア標を囲む直方体が範囲になる", () => {
+  const dimension = world.getDimension(DIM_ID);
+  setupBlock();
+  placeMarker(dimension, { x: 4, y: 60, z: -10 });
+  placeMarker(dimension, { x: 16, y: 70, z: 4 });
+
+  const range = playbackModule.resolveRange(dimension, LOC);
+  assert.equal(range.kind, "box");
+  // 標そのものも範囲に含めたいので、ブロック中心から半ブロックぶん広げる。
+  assert.deepEqual(range.min, { x: 4, y: 60, z: -10 });
+  assert.deepEqual(range.max, { x: 17, y: 71, z: 5 });
+});
+
+await test("エリア標が1個だけなら従来どおりの球に倒す", () => {
+  // 箱にならないので、置き途中で鳴らなくなってしまわないようにする。
+  const dimension = world.getDimension(DIM_ID);
+  setupBlock();
+  placeMarker(dimension, { x: 4, y: 60, z: -10 });
+
+  assert.equal(playbackModule.resolveRange(dimension, LOC).kind, "sphere");
+});
+
+await test("拡声器はエリア標より強い", () => {
+  const dimension = world.getDimension(DIM_ID);
+  setupBlock();
+  placeMarker(dimension, { x: 4, y: 60, z: -10 });
+  placeMarker(dimension, { x: 16, y: 70, z: 4 });
+  dimension.setBlockType({ x: 12, y: 64, z: -3 }, BLOCK_BROADCAST_ID);
+  memoryModule.setBlockLink(
+    DP_BROADCAST_LINK_PREFIX,
+    DIM_ID,
+    { x: 12, y: 64, z: -3 },
+    JUKEBOX_KEY
+  );
+
+  assert.equal(playbackModule.resolveRange(dimension, LOC).kind, "world");
+});
+
+await test("別ディメンションのエリア標は箱に混ぜない", () => {
+  const dimension = world.getDimension(DIM_ID);
+  setupBlock();
+  placeMarker(dimension, { x: 4, y: 60, z: -10 });
+  const nether = world.getDimension("minecraft:nether");
+  nether.setBlockType({ x: 16, y: 70, z: 4 }, BLOCK_AREA_ID);
+  memoryModule.setBlockLink(
+    DP_AREA_LINK_PREFIX,
+    "minecraft:nether",
+    { x: 16, y: 70, z: 4 },
+    JUKEBOX_KEY
+  );
+
+  // 同じディメンションの標が 1 個しか残らないので箱にならない。
+  assert.equal(playbackModule.resolveRange(dimension, LOC).kind, "sphere");
+});
+
+await test("箱の中の人にだけ、距離減衰なしで鳴る", () => {
+  const dimension = world.getDimension(DIM_ID);
+  const block = setupBlock();
+  placeMarker(dimension, { x: 8, y: 63, z: -6 });
+  placeMarker(dimension, { x: 13, y: 66, z: 0 });
+  placePlayer(dimension, "inside", { x: 12, y: 64, z: -2 });
+  // **箱の外だが、箱の外接球の中**に置く。外接球で人を引いてから箱で絞っているので、
+  // ここに置かないと「箱で絞る」処理を一度も通らない（変異テストで発覚）。
+  // 台からは 5 ブロックしか離れていないので、半径 16 の球なら聞こえてしまう位置。
+  placePlayer(dimension, "outside", { x: 11, y: 65, z: -8 });
+  commandLog.length = 0;
+
+  requestJukeboxPlay(block, areaSong());
+
+  const targets = playSoundCommands().map((e) => e.target);
+  assert.deepEqual(targets, ["player:inside"]);
+  // 箱の隅まで同じ音量で届かないと「部屋の形に合わせる」目的を果たさない。
+  assert.match(playSoundCommands()[0].command, /^playsound bgmjb\.s1\.solo @s ~ ~ ~ /);
+});
+
+await test("拡声器を繋ぐと別ディメンションの人にも鳴る", () => {
+  const dimension = world.getDimension(DIM_ID);
+  const block = setupBlock();
+  dimension.setBlockType({ x: 12, y: 64, z: -3 }, BLOCK_BROADCAST_ID);
+  memoryModule.setBlockLink(
+    DP_BROADCAST_LINK_PREFIX,
+    DIM_ID,
+    { x: 12, y: 64, z: -3 },
+    JUKEBOX_KEY
+  );
+  placePlayer(dimension, "near", { x: 11, y: 64, z: -3 });
+  placePlayer(world.getDimension("minecraft:nether"), "far", { x: 900, y: 64, z: 900 });
+  commandLog.length = 0;
+
+  requestJukeboxPlay(block, areaSong());
+
+  const targets = playSoundCommands().map((e) => e.target);
+  assert.deepEqual(targets.sort(), ["player:far", "player:near"]);
+});
+
+await test("同じ場所に置き直したエリア標は、古い繋ぎ先を引き継がない", () => {
+  // `/setblock` やワールド編集で消された標の記録は、破壊イベントが飛ばないぶん
+  // 掃除が回るまで残る。その座標に置き直すと掃除は「ブロックがある」と見るので、
+  // 置いたばかりの標が古い台に繋がったままになる。
+  const dimension = world.getDimension(DIM_ID);
+  const marker = { x: 4, y: 60, z: -10 };
+  placeMarker(dimension, marker);
+
+  world.afterEvents.playerPlaceBlock.emit({
+    dimension,
+    block: { typeId: BLOCK_AREA_ID, location: marker },
+  });
+
+  assert.equal(memoryModule.getBlockLink(DP_AREA_LINK_PREFIX, DIM_ID, marker), undefined);
+});
+
+await test("エリア標の記録はジュークボックスの掃除で消えない", () => {
+  // スピーカーと同じ罠。同じ一覧に混ぜると、「この座標に台が無い」という判定で
+  // 立っているそばから記録を消される。
+  const dimension = world.getDimension(DIM_ID);
+  placeMarker(dimension, { x: 4, y: 60, z: -10 });
+
+  memoryModule.sweepOrphanedJukeboxMemory(() => false);
+
+  assert.equal(
+    memoryModule.getBlockLink(DP_AREA_LINK_PREFIX, DIM_ID, { x: 4, y: 60, z: -10 }),
+    JUKEBOX_KEY
+  );
+});
+
+// --- 次の曲へ（スキップ） -------------------------------------------------------
+
+group("次の曲へ（スキップ）");
+
+const skipCatalog = () =>
+  makeCatalog(
+    [
+      {
+        id: "c",
+        display_name: "カテゴリ",
+        songs: [
+          song({ id: "s1", sound_event: "bgmjb.s1" }),
+          song({ id: "s2", sound_event: "bgmjb.s2" }),
+        ],
+      },
+    ],
+    ["bgmjb.s1", "bgmjb.s2"]
+  );
+
+await test("スキップで連続再生の次の曲へ進む", () => {
+  const catalog = skipCatalog();
+  playbackModule.setCatalog(catalog);
+  const block = setupBlock();
+  settingsModule.setPlaylistMode(DIM_ID, LOC, "sequence");
+  requestJukeboxPlay(block, catalog.categories[0].songs[0], undefined, catalog.categories[0].songs);
+
+  const result = playbackModule.skipJukebox(block.dimension, LOC);
+
+  assert.equal(result.skipped, true);
+  assert.equal(result.songId, "s2");
+  assert.equal(getActiveSongId(DIM_ID, LOC), "s2");
+});
+
+await test("スキップは予約を先に見る（曲が終わったときと同じ順序）", () => {
+  const catalog = skipCatalog();
+  playbackModule.setCatalog(catalog);
+  const block = setupBlock();
+  requestJukeboxPlay(block, catalog.categories[0].songs[0]);
+  settingsModule.enqueueSong(DIM_ID, LOC, "s2");
+
+  playbackModule.skipJukebox(block.dimension, LOC);
+
+  assert.equal(getActiveSongId(DIM_ID, LOC), "s2");
+  assert.deepEqual(settingsModule.getQueueSongIds(DIM_ID, LOC), [], "予約は使い切る");
+});
+
+await test("スキップはループを飛ばす（同じ曲に戻すのはスキップではない）", () => {
+  const catalog = skipCatalog();
+  playbackModule.setCatalog(catalog);
+  const block = setupBlock();
+  settingsModule.setJukeboxLoopMode(DIM_ID, LOC, "on");
+  requestJukeboxPlay(block, catalog.categories[0].songs[0]);
+  commandLog.length = 0;
+
+  const result = playbackModule.skipJukebox(block.dimension, LOC);
+
+  assert.equal(result.skipped, true);
+  assert.equal(result.stopped, true, "次が無ければ止まる");
+  assert.equal(getActiveSongId(DIM_ID, LOC), undefined);
+  // 鳴り残さない。ここで止めないと、次が無い場合に音だけが残る。
+  assert.ok(commandLog.some((e) => e.command.startsWith("stopsound")));
+});
+
+await test("鳴っていない台のスキップは何もしない", () => {
+  playbackModule.setCatalog(skipCatalog());
+  const block = setupBlock();
+  const result = playbackModule.skipJukebox(block.dimension, LOC);
+  assert.deepEqual(result, { skipped: false, reason: "idle" });
+});
+
+await test("スキップ投票は過半数で通る", () => {
+  const dimension = world.getDimension(DIM_ID);
+  const a = placePlayer(dimension, "v1", { x: 11, y: 64, z: -3 });
+  const b = placePlayer(dimension, "v2", { x: 12, y: 64, z: -3 });
+  placePlayer(dimension, "v3", { x: 13, y: 64, z: -3 });
+
+  const first = votingModule.castSkipVote(DIM_ID, LOC, a, "s1", 3);
+  assert.equal(first.passed, false);
+  assert.equal(first.need, 2);
+  // 同じ人が二度押しても増えない。
+  assert.equal(votingModule.castSkipVote(DIM_ID, LOC, a, "s1", 3).have, 1);
+  assert.equal(votingModule.castSkipVote(DIM_ID, LOC, b, "s1", 3).passed, true);
+});
+
+await test("曲が変わるとスキップ票は数え直す", () => {
+  // 前の曲の票が残っていると、次の曲がいきなり飛ぶ。
+  const dimension = world.getDimension(DIM_ID);
+  const a = placePlayer(dimension, "v1", { x: 11, y: 64, z: -3 });
+  const b = placePlayer(dimension, "v2", { x: 12, y: 64, z: -3 });
+  // 4 人居るので 2 票で通る。s1 でそこまで溜めても、曲が変われば 0 からになる。
+  votingModule.castSkipVote(DIM_ID, LOC, a, "s1", 4);
+  assert.equal(votingModule.castSkipVote(DIM_ID, LOC, b, "s1", 4).passed, true);
+
+  const next = votingModule.castSkipVote(DIM_ID, LOC, a, "s2", 4);
+  assert.equal(next.have, 1);
+  assert.equal(next.passed, false);
+});
+
+await test("聞いている人数を数えられる", () => {
+  const dimension = world.getDimension(DIM_ID);
+  const block = setupBlock();
+  placePlayer(dimension, "l1", { x: 11, y: 64, z: -3 });
+  placePlayer(dimension, "l2", { x: 12, y: 64, z: -3 });
+  placePlayer(dimension, "far", { x: 200, y: 64, z: 200 });
+
+  requestJukeboxPlay(block, oneSong());
+
+  assert.equal(playbackModule.listenerCountOf(DIM_ID, LOC), 2);
+});
+
+// --- 曲間の間 -------------------------------------------------------------------
+
+group("曲間の間");
+
+await test("間を設定すると、その秒数だけ空けてから次の曲が鳴る", async () => {
+  const catalog = skipCatalog();
+  playbackModule.setCatalog(catalog);
+  const block = setupBlock();
+  settingsModule.setPlaylistMode(DIM_ID, LOC, "sequence");
+  settingsModule.setSongGapSeconds(DIM_ID, LOC, 3);
+  requestJukeboxPlay(block, catalog.categories[0].songs[0], undefined, catalog.categories[0].songs);
+
+  playbackModule.skipJukebox(block.dimension, LOC);
+  commandLog.length = 0;
+
+  await advanceTicks(2 * 20);
+  assert.equal(playSoundCommands().length, 0, "まだ間のあいだ");
+  // 間のあいだも「この台は動いている」ことにしておかないと、感知や
+  // レッドストーンの巡回が「止まっている」と見て頭から鳴らし直してしまう。
+  assert.equal(getActiveSongId(DIM_ID, LOC), "s2");
+
+  await advanceTicks(2 * 20);
+  assert.equal(playSoundCommands().length, 1, "間が明けたら鳴る");
+});
+
+await test("間のあいだに止めたら次の曲は鳴らない", async () => {
+  const catalog = skipCatalog();
+  playbackModule.setCatalog(catalog);
+  const block = setupBlock();
+  settingsModule.setPlaylistMode(DIM_ID, LOC, "sequence");
+  settingsModule.setSongGapSeconds(DIM_ID, LOC, 3);
+  requestJukeboxPlay(block, catalog.categories[0].songs[0], undefined, catalog.categories[0].songs);
+  playbackModule.skipJukebox(block.dimension, LOC);
+
+  stopJukeboxModule.stopJukebox(block.dimension, LOC);
+  commandLog.length = 0;
+  await advanceTicks(5 * 20);
+
+  assert.equal(playSoundCommands().length, 0);
+  assert.equal(getActiveSongId(DIM_ID, LOC), undefined);
+});
+
+// --- 条件（戦闘・地下） ------------------------------------------------------------
+
+group("戦闘と地下で曲を変える");
+
+await test("条件の優先順位は 戦闘 → 雨 → 夜 → 昼", () => {
+  const night = 15000;
+  assert.equal(
+    playbackModule.pickCondition({ combat: true, raining: true, timeOfDay: night }, CONDITION_KEYS),
+    CONDITION_COMBAT
+  );
+  assert.equal(
+    playbackModule.pickCondition({ raining: true, timeOfDay: night }, CONDITION_KEYS),
+    CONDITION_RAIN
+  );
+  assert.equal(playbackModule.pickCondition({ timeOfDay: night }, CONDITION_KEYS), CONDITION_NIGHT);
+  assert.equal(playbackModule.pickCondition({ timeOfDay: 6000 }, CONDITION_KEYS), CONDITION_DAY);
+  assert.equal(playbackModule.pickCondition({}, CONDITION_KEYS), undefined, "何も取れなければ無し");
+});
+
+await test("地下は個人BGMの条件にしかない", () => {
+  // 台は動かないので、その台にとって「地下かどうか」は常に同じ値になり条件にならない。
+  assert.ok(!CONDITION_KEYS.includes(CONDITION_UNDERGROUND));
+  assert.ok(SOLO_CONDITION_KEYS.includes(CONDITION_UNDERGROUND));
+  assert.equal(
+    playbackModule.pickCondition({ underground: true, timeOfDay: 6000 }, SOLO_CONDITION_KEYS),
+    CONDITION_UNDERGROUND
+  );
+});
+
+await test("敵が近くにいると台が戦闘の曲へ移る", () => {
+  const dimension = world.getDimension(DIM_ID);
+  const catalog = skipCatalog();
+  playbackModule.setCatalog(catalog);
+  setupBlock();
+  settingsModule.setConditionSong(DIM_ID, LOC, CONDITION_COMBAT, "s2");
+
+  assert.equal(playbackModule.conditionSongFor(dimension, LOC), undefined, "敵が居なければ移らない");
+
+  const zombie = dimension.spawnEntity("minecraft:zombie", { x: 12, y: 64, z: -3 });
+  zombie.families = [MONSTER_FAMILY];
+
+  assert.equal(playbackModule.conditionSongFor(dimension, LOC).id, "s2");
+});
+
+await test("遠くの敵では戦闘の曲にならない", () => {
+  const dimension = world.getDimension(DIM_ID);
+  playbackModule.setCatalog(skipCatalog());
+  setupBlock();
+  settingsModule.setConditionSong(DIM_ID, LOC, CONDITION_COMBAT, "s2");
+  const zombie = dimension.spawnEntity("minecraft:zombie", { x: 200, y: 64, z: 200 });
+  zombie.families = [MONSTER_FAMILY];
+
+  assert.equal(playbackModule.conditionSongFor(dimension, LOC), undefined);
+});
+
+await test("空が見えないと個人BGMが地下の曲へ移る", () => {
+  const dimension = world.getDimension(DIM_ID);
+  playbackModule.setCatalog(skipCatalog());
+  const player = placePlayer(dimension, "spelunker", { x: 10, y: 30, z: -3 });
+  settingsModule.setSoloConditionSong(player, CONDITION_UNDERGROUND, "s2");
+
+  assert.equal(
+    playbackModule.playerConditionSongFor(player),
+    undefined,
+    "既定のレイは何にも当たらない＝空が見えている"
+  );
+
+  // 真上に屋根がある状態。
+  dimension.setBlockFromRay(() => ({ block: {} }));
+  assert.equal(playbackModule.playerConditionSongFor(player).id, "s2");
+});
+
+await test("レイが使えない環境では高さで代用する", () => {
+  const dimension = world.getDimension(DIM_ID);
+  playbackModule.setCatalog(skipCatalog());
+  const player = placePlayer(dimension, "spelunker", { x: 10, y: 30, z: -3 });
+  settingsModule.setSoloConditionSong(player, CONDITION_UNDERGROUND, "s2");
+  dimension.getBlockFromRay = undefined;
+
+  assert.equal(playbackModule.playerConditionSongFor(player).id, "s2", "y=30 は代用の閾値より下");
+});
+
+await test("個人BGMは曲の切れ目で条件の曲へ移る", async () => {
+  const dimension = world.getDimension(DIM_ID);
+  const catalog = skipCatalog();
+  playbackModule.setCatalog(catalog);
+  const player = placePlayer(dimension, "solo-cond", { x: 10, y: 30, z: -3 });
+  settingsModule.setSoloConditionSong(player, CONDITION_UNDERGROUND, "s2");
+  dimension.setBlockFromRay(() => ({ block: {} }));
+
+  playSolo(player, catalog.categories[0].songs[0]); // 10 秒・ループなし
+  assert.equal(getActiveSoloSongId(player.id), "s1", "鳴っている曲は途中で切り替えない");
+
+  await advanceTicks(11 * 20);
+  assert.equal(getActiveSoloSongId(player.id), "s2");
+});
+
+// --- 再生中のバー ----------------------------------------------------------------
+
+group("再生中のバー表示");
+
+await test("バーは経過にしたがって伸びる", () => {
+  assert.equal(
+    playbackModule.buildProgressText("曲1", 0, 200, 10),
+    "曲1 [----------] 0:00 / 3:20"
+  );
+  assert.equal(
+    playbackModule.buildProgressText("曲1", 100, 200, 10),
+    "曲1 [=====-----] 1:40 / 3:20"
+  );
+  assert.equal(
+    playbackModule.buildProgressText("曲1", 200, 200, 10),
+    "曲1 [==========] 3:20 / 3:20"
+  );
+});
+
+await test("長さが 0 でも壊れない", () => {
+  assert.equal(playbackModule.buildProgressText("曲1", 5, 0, 4), "曲1 [----] 0:00 / 0:00");
+});
+
+await test("バーは既定で出ない（入れた人にだけ出る）", async () => {
+  const dimension = world.getDimension(DIM_ID);
+  const block = setupBlock();
+  const quiet = placePlayer(dimension, "quiet", { x: 11, y: 64, z: -3 });
+  const wants = placePlayer(dimension, "wants", { x: 12, y: 64, z: -3 });
+  settingsModule.setProgressEnabled(wants, true);
+  actionBarLog.length = 0;
+
+  requestJukeboxPlay(block, oneSong());
+  await advanceTicks(20);
+
+  const shown = actionBarLog.map((e) => e.playerId);
+  assert.ok(shown.includes(wants.id));
+  assert.ok(!shown.includes(quiet.id), "アクションバーは他のアドオンも使う場所なので勝手に書かない");
+});
+
+// --- 曲名表示 ------------------------------------------------------------------
+
+group("曲名表示");
+
+function labels() {
+  return fakeEntities.filter((e) => e.typeId === ENTITY_LABEL_ID);
+}
+
+await test("曲名表示は既定で出ない", () => {
+  const block = setupBlock();
+  requestJukeboxPlay(block, oneSong());
+  assert.equal(labels().length, 0);
+});
+
+await test("入れると台の上に曲名が浮かぶ", () => {
+  const block = setupBlock();
+  settingsModule.setLabelEnabled(DIM_ID, LOC, true);
+
+  requestJukeboxPlay(block, oneSong());
+
+  assert.equal(labels().length, 1);
+  assert.ok(labels()[0].nameTag.includes("曲1"));
+  assert.ok(labels()[0].location.y > 64.5, "台の上に出す");
+});
+
+await test("止めると曲名も消える", () => {
+  const block = setupBlock();
+  settingsModule.setLabelEnabled(DIM_ID, LOC, true);
+  requestJukeboxPlay(block, oneSong());
+
+  stopJukeboxModule.stopJukebox(block.dimension, LOC);
+
+  assert.equal(labels().length, 0);
+});
+
+await test("台を壊すと曲名も消える", () => {
+  const block = setupBlock();
+  settingsModule.setLabelEnabled(DIM_ID, LOC, true);
+  requestJukeboxPlay(block, oneSong());
+
+  onJukeboxRemoved(block.dimension, LOC);
+
+  assert.equal(labels().length, 0);
+});
+
+await test("札は 1 台につき 1 つしか出ない", () => {
+  const block = setupBlock();
+  settingsModule.setLabelEnabled(DIM_ID, LOC, true);
+  // 連打よけはプレイヤーごとなので、別々の人として頼む。
+  requestJukeboxPlay(block, oneSong(), new FakePlayer("a"));
+  requestJukeboxPlay(block, { ...oneSong(), id: "s2", displayName: "曲2" }, new FakePlayer("b"));
+
+  assert.equal(labels().length, 1);
+  assert.ok(labels()[0].nameTag.includes("曲2"), "曲が変わったら書き換える");
+});
+
+await test("鳴っている最中に曲名表示を切ると、その場で札が消える", () => {
+  // 札は曲を鳴らし始めるときにしか作り直さないので、出し直す手立てが無いと
+  // 「切ったのに今の曲のあいだは浮いたまま」になる。
+  playbackModule.setCatalog(skipCatalog());
+  const block = setupBlock();
+  settingsModule.setLabelEnabled(DIM_ID, LOC, true);
+  requestJukeboxPlay(block, skipCatalog().categories[0].songs[0]);
+  assert.equal(labels().length, 1);
+
+  settingsModule.setLabelEnabled(DIM_ID, LOC, false);
+  playbackModule.refreshLabel(block.dimension, LOC);
+
+  assert.equal(labels().length, 0);
+});
+
+await test("/setblock で台を消しても札が残らない", async () => {
+  const block = setupBlock();
+  settingsModule.setLabelEnabled(DIM_ID, LOC, true);
+  requestJukeboxPlay(block, oneSong());
+
+  // 破壊イベントの飛ばない消え方。見張りが気づくまでが唯一のきっかけになる。
+  block.dimension.setBlockType(LOC, "minecraft:air");
+  await advanceTicks(20);
+
+  assert.equal(labels().length, 0, "消えた台の上に文字だけ浮いたままにしない");
+});
+
+await test("迷子の札は掃除で消える", () => {
+  // ワールドを読み込み直すと再生状態は空になるが、札はエンティティなので残る。
+  const dimension = world.getDimension(DIM_ID);
+  dimension.spawnEntity(ENTITY_LABEL_ID, { x: 10.5, y: 65.7, z: -2.5 });
+
+  const result = playbackModule.sweepLabels(dimension);
+
+  assert.equal(result.removed, 1);
+  assert.equal(labels().length, 0);
+});
+
+await test("鳴っている台の札は掃除で消さない", () => {
+  const block = setupBlock();
+  settingsModule.setLabelEnabled(DIM_ID, LOC, true);
+  requestJukeboxPlay(block, oneSong());
+
+  playbackModule.sweepLabels(block.dimension);
+
+  assert.equal(labels().length, 1);
+});
+
+// --- ジングル装置 ----------------------------------------------------------------
+
+group("ジングル装置");
+
+const JINGLE_LOC = { x: 20, y: 64, z: 0 };
+
+await test("ジングルは鳴っている BGM を止めない", () => {
+  const dimension = world.getDimension(DIM_ID);
+  const block = setupBlock();
+  dimension.setBlockType(JINGLE_LOC, BLOCK_JINGLE_ID);
+  placePlayer(dimension, "shopper", { x: 20, y: 64, z: 1 });
+  requestJukeboxPlay(block, oneSong());
+  commandLog.length = 0;
+
+  const result = playbackModule.playJingle(dimension, JINGLE_LOC, oneSong());
+
+  assert.equal(result.played, true);
+  // 後着優先で前の音を止めるのは BGM の話。ジングルは重なるのが目的。
+  assert.equal(commandLog.filter((e) => e.command.startsWith("stopsound")).length, 0);
+  assert.equal(getActiveSongId(DIM_ID, LOC), "s1", "BGM は鳴り続ける");
+});
+
+await test("ジングルは範囲の外には届かない", () => {
+  const dimension = world.getDimension(DIM_ID);
+  dimension.setBlockType(JINGLE_LOC, BLOCK_JINGLE_ID);
+  settingsModule.setJingleRadius(DIM_ID, JINGLE_LOC, 2);
+  placePlayer(dimension, "near", { x: 21, y: 64, z: 0 });
+  placePlayer(dimension, "far", { x: 30, y: 64, z: 0 });
+  commandLog.length = 0;
+
+  playbackModule.playJingle(dimension, JINGLE_LOC, oneSong());
+
+  assert.deepEqual(playSoundCommands().map((e) => e.target), ["player:near"]);
+});
+
+/** 巡回で鳴らせる状態のジングル装置を置く。 */
+function setupJingle(dimension, trigger = "near") {
+  dimension.setBlockType(JINGLE_LOC, BLOCK_JINGLE_ID);
+  settingsModule.setJingleSongId(DIM_ID, JINGLE_LOC, sampleSong().id);
+  settingsModule.setJingleTrigger(DIM_ID, JINGLE_LOC, trigger);
+}
+
+await test("最初から人が範囲に居ても、ジングルはいきなり鳴らない", () => {
+  // ワールドを読み込み直した直後は、既に範囲に立っている装置がありうる。
+  // 初回の巡回を「入ってきた」と読むと、誰も動いていないのに一斉に鳴り出す。
+  const dimension = world.getDimension(DIM_ID);
+  setupJingle(dimension);
+  placePlayer(dimension, "standing", { x: 20, y: 64, z: 1 });
+  commandLog.length = 0;
+
+  mainModule.pollJingles();
+
+  assert.equal(playSoundCommands().length, 0);
+});
+
+await test("ジングルは入った瞬間だけ鳴り、立っている間は鳴り続けない", () => {
+  const dimension = world.getDimension(DIM_ID);
+  setupJingle(dimension);
+  commandLog.length = 0;
+
+  mainModule.pollJingles(); // 誰も居ない状態を覚える
+  placePlayer(dimension, "customer", { x: 20, y: 64, z: 1 });
+  mainModule.pollJingles();
+  assert.equal(playSoundCommands().length, 1);
+
+  mainModule.pollJingles();
+  mainModule.pollJingles();
+  assert.equal(playSoundCommands().length, 1, "立っている間は鳴り続けない");
+});
+
+await test("信号の立ち上がりでジングルが鳴る", () => {
+  const dimension = world.getDimension(DIM_ID);
+  setupJingle(dimension, "redstone");
+  placePlayer(dimension, "listener", { x: 20, y: 64, z: 1 });
+  dimension.setRedstonePower({ x: 21, y: 64, z: 0 }, 0);
+  commandLog.length = 0;
+
+  mainModule.pollJingles();
+  dimension.setRedstonePower({ x: 21, y: 64, z: 0 }, 15);
+  mainModule.pollJingles();
+
+  assert.equal(playSoundCommands().length, 1);
+});
+
+await test("発火を「しない」にした装置は鳴らない", () => {
+  const dimension = world.getDimension(DIM_ID);
+  setupJingle(dimension, "off");
+  commandLog.length = 0;
+
+  mainModule.pollJingles();
+  placePlayer(dimension, "customer", { x: 20, y: 64, z: 1 });
+  mainModule.pollJingles();
+
+  assert.equal(playSoundCommands().length, 0, "置いただけの装置が鳴り出さない");
+});
+
+await test("曲を選んでいない装置は鳴らない", () => {
+  const dimension = world.getDimension(DIM_ID);
+  dimension.setBlockType(JINGLE_LOC, BLOCK_JINGLE_ID);
+  settingsModule.setJingleTrigger(DIM_ID, JINGLE_LOC, "near");
+  commandLog.length = 0;
+
+  mainModule.pollJingles();
+  placePlayer(dimension, "customer", { x: 20, y: 64, z: 1 });
+  mainModule.pollJingles();
+
+  assert.equal(playSoundCommands().length, 0);
+});
+
+await test("ジングル装置を壊すと設定も消える", () => {
+  const dimension = world.getDimension(DIM_ID);
+  setupJingle(dimension);
+
+  world.afterEvents.playerBreakBlock.emit({
+    brokenBlockPermutation: { type: { id: BLOCK_JINGLE_ID } },
+    dimension,
+    block: { location: JINGLE_LOC },
+  });
+
+  assert.equal(settingsModule.getJingleSongId(DIM_ID, JINGLE_LOC), undefined);
+  assert.equal(settingsModule.getJingleTrigger(DIM_ID, JINGLE_LOC), "off");
+});
+
+await test("ジングルはループも停止の対象にもならない", async () => {
+  const dimension = world.getDimension(DIM_ID);
+  dimension.setBlockType(JINGLE_LOC, BLOCK_JINGLE_ID);
+  placePlayer(dimension, "shopper", { x: 20, y: 64, z: 1 });
+
+  playbackModule.playJingle(dimension, JINGLE_LOC, { ...oneSong(), loop: true });
+  commandLog.length = 0;
+  await advanceTicks(30 * 20);
+
+  assert.equal(playSoundCommands().length, 0, "掛け直さない");
+});
+
+// --- 再生回数 ------------------------------------------------------------------
+
+group("再生回数");
+
+await test("曲が変わったときだけ数える", async () => {
+  const catalog = skipCatalog();
+  playbackModule.setCatalog(catalog);
+  const block = setupBlock();
+  settingsModule.setJukeboxLoopMode(DIM_ID, LOC, "on");
+
+  requestJukeboxPlay(block, catalog.categories[0].songs[0]); // 10 秒・ループ
+  await advanceTicks(25 * 20); // 2 周ぶん回す
+
+  // ループの掛け直しで数えると、曲の長さの違いがそのまま回数の差になって
+  // 「よく鳴っている曲」が「短い曲の一覧」になってしまう。
+  assert.equal(memoryModule.getPlayCounts().get("s1"), 1);
+});
+
+await test("別の曲へ移ると数が増える", () => {
+  const catalog = skipCatalog();
+  playbackModule.setCatalog(catalog);
+  const block = setupBlock();
+
+  // 連打よけはプレイヤーごとなので、別々の人として頼む。
+  requestJukeboxPlay(block, catalog.categories[0].songs[0], new FakePlayer("a"));
+  requestJukeboxPlay(block, catalog.categories[0].songs[1], new FakePlayer("b"));
+
+  assert.equal(memoryModule.getPlayCounts().get("s1"), 1);
+  assert.equal(memoryModule.getPlayCounts().get("s2"), 1);
+});
+
+await test("再生回数は台を壊しても残る", () => {
+  const catalog = skipCatalog();
+  playbackModule.setCatalog(catalog);
+  const block = setupBlock();
+  requestJukeboxPlay(block, catalog.categories[0].songs[0]);
+
+  onJukeboxRemoved(block.dimension, LOC);
+
+  assert.equal(memoryModule.getPlayCounts().get("s1"), 1, "ワールド全体の記録なので消えない");
+});
+
+// --- 台のロック -----------------------------------------------------------------
+
+group("台のロック");
+
+await test("ロックしていない台は誰でも触れる", () => {
+  const someone = new FakePlayer("anyone");
+  assert.equal(settingsModule.canOperateJukebox(DIM_ID, LOC, someone), true);
+});
+
+await test("ロックすると本人しか触れない", () => {
+  const owner = new FakePlayer("owner");
+  const other = new FakePlayer("other");
+  settingsModule.setJukeboxOwner(DIM_ID, LOC, owner);
+
+  assert.equal(settingsModule.canOperateJukebox(DIM_ID, LOC, owner), true);
+  assert.equal(settingsModule.canOperateJukebox(DIM_ID, LOC, other), false);
+  assert.equal(settingsModule.getJukeboxOwner(DIM_ID, LOC).id, owner.id);
+});
+
+await test("ロックは外せる", () => {
+  const owner = new FakePlayer("owner");
+  settingsModule.setJukeboxOwner(DIM_ID, LOC, owner);
+  settingsModule.setJukeboxOwner(DIM_ID, LOC, undefined);
+
+  assert.equal(settingsModule.getJukeboxOwner(DIM_ID, LOC), undefined);
+  assert.equal(settingsModule.canOperateJukebox(DIM_ID, LOC, new FakePlayer("other")), true);
+});
+
+await test("ロックした台は他人が右クリックしても開かない", async () => {
+  const block = setupBlock();
+  const owner = new FakePlayer("owner");
+  const other = new FakePlayer("other");
+  settingsModule.setJukeboxOwner(DIM_ID, LOC, owner);
+  pressByLabel([]);
+
+  world.beforeEvents.playerInteractWithBlock.emit(interactEvent(block, other));
+  await flush();
+
+  assert.equal(formLog.length, 0, "メニューが開かない");
+  // 黙って無反応にすると、ロックなのかアドオンが壊れているのか区別できない。
+  assert.ok(
+    other.messages.some((m) => m.includes("ロックしています")),
+    other.messages.join(" / ")
+  );
+});
+
+await test("ロックした本人は今までどおり開ける", async () => {
+  const block = setupBlock();
+  const owner = new FakePlayer("owner");
+  settingsModule.setJukeboxOwner(DIM_ID, LOC, owner);
+  pressByLabel([]);
+
+  world.beforeEvents.playerInteractWithBlock.emit(interactEvent(block, owner));
+  await flush();
+
+  assert.equal(formLog.length, 1);
+});
+
+await test("ロックされた台はリモコンからも操作できない", () => {
+  // ブロックを右クリックする経路だけ塞いでも、登録済みのリモコンから
+  // 触れてしまってはロックの意味が無い。
+  const buttons = buildRemoteMenuButtons({
+    link: { dimensionId: DIM_ID, location: LOC },
+    locked: true,
+    linkCount: 1,
+  }).map((b) => b.label);
+
+  assert.ok(!buttons.some((label) => label.includes("ジュークボックス")));
+  assert.ok(buttons.includes("個人BGMを再生"), "自分のBGMまで巻き込まない");
+  assert.ok(
+    buttons.some((label) => label.includes("リンクを解除")),
+    "自分のリモコンを自由にできなくなるのは筋が違う"
+  );
+});
+
+await test("台を壊すとロックも消える", () => {
+  const block = setupBlock();
+  settingsModule.setJukeboxOwner(DIM_ID, LOC, new FakePlayer("owner"));
+
+  onJukeboxRemoved(block.dimension, LOC);
+
+  // 持ち主が二度と来なくなっても、壊せば記録ごと消えるので詰みはしない。
+  assert.equal(settingsModule.getJukeboxOwner(DIM_ID, LOC), undefined);
+});
+
+// --- まとめて設定 ----------------------------------------------------------------
+
+group("まとめて設定（スイッチとつまみ）");
+
+await test("未リンクなら台の項目は並ばない", () => {
+  // **ここがずれると、台の設定に自分の音量が書き込まれる。**
+  // `ModalFormData` は値を並び順の配列で返すので、並びが正本になる。
+  const ids = buildBulkFields({ hasJukebox: false }).map((f) => f.id);
+  assert.deepEqual(ids, [
+    "solo_loop",
+    "solo_volume",
+    "my_jukebox_volume",
+    "solo_mode",
+    "progress",
+  ]);
+});
+
+await test("他人がロックした台ではロックのスイッチを出さない", () => {
+  const ids = buildBulkFields({ hasJukebox: true, locked: true, lockedByOther: true }).map(
+    (f) => f.id
+  );
+  assert.ok(!ids.includes("lock"), "押せるのに何も起きないスイッチは出さない");
+  assert.ok(ids.includes("redstone"), "ほかの項目は残る");
+});
+
+await test("数か型が合わなければ読まない", () => {
+  const fields = buildBulkFields({ hasJukebox: false });
+  assert.equal(readBulkValues(fields, [0, 50, 50, true]).ok, false, "数が足りない");
+  assert.equal(readBulkValues(fields, [0, 50, 50, true, false, 1]).ok, false, "数が多い");
+  assert.equal(readBulkValues(fields, [0, 50, 50, "true", false]).ok, false, "型が違う");
+  assert.equal(readBulkValues(fields, [3, 50, 50, true, false]).ok, false, "選択肢の外");
+  assert.equal(readBulkValues(fields, [-1, 50, 50, true, false]).ok, false, "選択肢の外");
+  assert.equal(readBulkValues(fields, undefined).ok, false, "そもそも返ってこない");
+  assert.equal(readBulkValues(fields, [0, 50, 50, true, false]).ok, true);
+});
+
+await test("変わった項目だけ返す", () => {
+  const fields = buildBulkFields({
+    hasJukebox: false,
+    soloVolume: 1,
+    myJukeboxVolume: 1,
+    usePlaysound: true,
+    progress: false,
+  });
+  const read = readBulkValues(fields, [0, 100, 40, true, false]);
+  assert.equal(read.ok, true);
+  assert.deepEqual(
+    read.changed.map((c) => c.field.id),
+    ["my_jukebox_volume"]
+  );
+});
+
+await test("スイッチとつまみを1回の送信でまとめて変えられる", async () => {
+  const block = setupBlock();
+  const player = new FakePlayer("bulk-apply");
+
+  pressBulkSettings({
+    レッドストーンで操作: true,
+    音符を出す: false,
+    聞こえる範囲: 32,
+  });
+  await settle(openMainMenu(player, block, uiCatalog()));
+
+  assert.equal(settingsModule.getRedstoneEnabled(DIM_ID, LOC), true);
+  assert.equal(settingsModule.getParticleEnabled(DIM_ID, LOC), false);
+  assert.equal(settingsModule.getJukeboxRadius(DIM_ID, LOC), 32);
+  // 触っていないものは書き換わらない。
+  assert.equal(settingsModule.getVotingEnabled(DIM_ID, LOC), false);
+  assert.equal(settingsModule.getJukeboxVolume(DIM_ID, LOC), 1);
+  // まとめて変えられる以上、「押した覚えのない項目が変わっていた」に気づける形が要る。
+  assert.ok(
+    player.messages.some((m) => m.includes("設定を変えました")),
+    player.messages.join(" / ")
+  );
+});
+
+await test("まとめ画面から台をロックできる", async () => {
+  const block = setupBlock();
+  const player = new FakePlayer("bulk-lock");
+
+  pressBulkSettings({ 自分だけが操作: true });
+  await settle(openMainMenu(player, block, uiCatalog()));
+
+  const owner = settingsModule.getJukeboxOwner(DIM_ID, LOC);
+  assert.ok(owner, "ロックが掛かっていない");
+  assert.equal(owner.id, player.id);
+});
+
+await test("未リンクで送っても台の設定は書き換わらない", async () => {
+  setupBlock();
+  const player = playerWithRemote("bulk-unlinked");
+  settingsModule.setJukeboxVolume(DIM_ID, LOC, 0.5);
+
+  pressBulkSettings({ "個人BGMの音量": 20 });
+  await settle(openRemoteMenu(player, uiCatalog()));
+
+  assert.equal(settingsModule.getSoloVolume(player), 0.2);
+  assert.equal(
+    settingsModule.getJukeboxVolume(DIM_ID, LOC),
+    0.5,
+    "台の音量に自分の音量が書き込まれている"
+  );
+});
+
+await test("まとめ画面を作れない環境では1つずつの画面に落ちる", async () => {
+  const block = setupBlock();
+  const player = new FakePlayer("bulk-fallback");
+
+  breakModalSliders();
+  try {
+    pressByLabel(["音量などの設定"]);
+    await settle(openMainMenu(player, block, uiCatalog()));
+  } finally {
+    restoreModalSliders();
+  }
+
+  // 「開いても何も起きない」を作らない。
+  assert.ok(
+    player.messages.some((m) => m.includes("1 つずつ")),
+    player.messages.join(" / ")
+  );
+  const last = formLog[formLog.length - 1];
+  assert.ok(
+    last.buttons.some((b) => b.includes("レッドストーンで操作")),
+    last.buttons.join(" / ")
+  );
+});
+
+await test("設定を開くと、いきなりスイッチの画面が出る", async () => {
+  const block = setupBlock();
+  const player = new FakePlayer("bulk-first");
+
+  pressBulkSettings();
+  await settle(openMainMenu(player, block, uiCatalog()));
+
+  // メインメニュー（ボタン）の次が設定画面（モーダル）。間にボタンの一覧を挟まない。
+  assert.equal(formLog[1].modal, true, formLog.map((f) => (f.modal ? "modal" : "buttons")));
+  const kinds = bulkControls().map((c) => c.type);
+  assert.ok(kinds.includes("toggle"), "スイッチが出ること");
+  assert.ok(kinds.includes("slider"), "つまみが出ること");
+  assert.ok(kinds.includes("dropdown"), "選択肢が出ること");
+});
+
+await test("人が近づいたら鳴らす、も選択肢から選べる", async () => {
+  const block = setupBlock();
+  const player = new FakePlayer("bulk-sensor");
+
+  pressBulkChoice("人が近づいたら鳴らす", "近いほど大きい");
+  await settle(openMainMenu(player, block, uiCatalog()));
+
+  assert.equal(settingsModule.getSensorMode(DIM_ID, LOC), "near");
+});
+
+await test("「ほかの設定を開く」は設定として書き込まれない", async () => {
+  const block = setupBlock();
+  const player = new FakePlayer("bulk-open");
+
+  // 行き先を選ぶだけ。設定は 1 つも触っていない。
+  pressByLabelWithText(["音量などの設定", "名前"], "酒場のBGM");
+  await settle(openMainMenu(player, block, uiCatalog()));
+
+  assert.equal(settingsModule.getJukeboxName(DIM_ID, LOC), "酒場のBGM");
+  assert.ok(
+    !player.messages.some((m) => m.includes("設定を変えました")),
+    player.messages.join(" / ")
+  );
+  // 画面を移るだけで「変更はありません」と言わない（移った先で何か失敗した
+  // ように見える）。名前を付けたあとに設定画面へ戻るので、1 通目で見る。
+  assert.ok(
+    player.messages[0].includes("酒場のBGM"),
+    player.messages.join(" / ")
+  );
+});
+
+await test("設定を変えて、同じ送信で別の画面にも移れる", async () => {
+  const block = setupBlock();
+  const player = new FakePlayer("bulk-open2");
+
+  let index = 0;
+  setFormResponder((form) => {
+    if (form.controls) {
+      const values = form.controls.map((c) => c.defaultValue);
+      const volume = form.controls.findIndex((c) => c.label.includes("この台の音量"));
+      values[volume] = 40;
+      const at = form.controls.findIndex((c) => c.label === "ほかの設定を開く");
+      values[at] = form.controls[at].items.findIndex((i) => i.includes("1つずつ変える"));
+      return { canceled: false, formValues: values };
+    }
+    if (index >= 1) {
+      return { canceled: true, cancelationReason: FormCancelationReason.UserClosed };
+    }
+    index += 1;
+    return {
+      canceled: false,
+      selection: form.buttons.findIndex((b) => b.label.includes("音量などの設定")),
+    };
+  });
+  await settle(openMainMenu(player, block, uiCatalog()));
+
+  assert.equal(settingsModule.getJukeboxVolume(DIM_ID, LOC), 0.4, "設定は書かれる");
+  const last = formLog[formLog.length - 1];
+  assert.ok(last.buttons.some((b) => b.includes("ループ:")), "1つずつの画面へ移る");
+});
+
+await test("1つずつの画面には、まとめ画面の項目だけが並ぶ", async () => {
+  const block = setupBlock();
+  const player = new FakePlayer("bulk-individual");
+
+  pressByLabel(["音量などの設定", "1つずつ変える"]);
+  await settle(openMainMenu(player, block, uiCatalog()));
+
+  const labels = formLog[formLog.length - 1].buttons;
+  assert.ok(labels.some((b) => b.includes("ジュークボックスの音量:")));
+  assert.ok(labels.some((b) => b.includes("ループ:")), labels.join(" / "));
+  // 同じ設定への入口が 2 つ並ぶと、どちらが効くのか分からなくなる。
+  // 説明つきの画面に出すのは設定そのものだけで、別画面への入口は出さない。
+  assert.ok(!labels.some((b) => b.includes("プレイリストを編集")), labels.join(" / "));
 });
 
 // --- 結果 --------------------------------------------------------------------

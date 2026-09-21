@@ -91,8 +91,9 @@ export class ModalFormData {
     return this;
   }
 
+  /** 既定値の鍵はドロップダウンだけ `defaultValueIndex`（server-ui 2.0）。 */
   dropdown(label, items, options = {}) {
-    this.controls.push({ type: "dropdown", label, items, defaultValue: options.defaultValue });
+    this.controls.push({ type: "dropdown", label, items, defaultValue: options.defaultValueIndex });
     return this;
   }
 

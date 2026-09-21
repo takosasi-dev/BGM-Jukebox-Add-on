@@ -11,6 +11,9 @@
           "enabled_states": ["minecraft:cardinal_direction"],
           "y_rotation_offset": 180
         }
+      },
+      "states": {
+        "bgmjb:style": [0, 1, 2, 3]
       }
     },
     "components": {
@@ -63,6 +66,45 @@
         "condition": "q.block_state('minecraft:cardinal_direction') == 'east'",
         "components": {
           "minecraft:transformation": { "rotation": [0, -90, 0] }
+        }
+      },
+      {
+        "condition": "q.block_state('bgmjb:style') == 1",
+        "components": {
+          "minecraft:material_instances": {
+            "*": {
+              "texture": "bgmjb_jukebox_dark",
+              "render_method": "opaque",
+              "face_dimming": true,
+              "ambient_occlusion": 1
+            }
+          }
+        }
+      },
+      {
+        "condition": "q.block_state('bgmjb:style') == 2",
+        "components": {
+          "minecraft:material_instances": {
+            "*": {
+              "texture": "bgmjb_jukebox_light",
+              "render_method": "opaque",
+              "face_dimming": true,
+              "ambient_occlusion": 1
+            }
+          }
+        }
+      },
+      {
+        "condition": "q.block_state('bgmjb:style') == 3",
+        "components": {
+          "minecraft:material_instances": {
+            "*": {
+              "texture": "bgmjb_jukebox_brass",
+              "render_method": "opaque",
+              "face_dimming": true,
+              "ambient_occlusion": 1
+            }
+          }
         }
       }
     ]

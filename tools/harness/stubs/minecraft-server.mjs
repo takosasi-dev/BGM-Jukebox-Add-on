@@ -4,8 +4,77 @@
 
 export const commandLog = [];
 
+/** 出たパーティクル。演出が「出た／出ない」だけを見るために使う。 */
+export const particleLog = [];
+
+/** 出たアクションバー。`{playerId, text}`。バー表示が「出た／出ない」を見るために使う。 */
+export const actionBarLog = [];
+
+/**
+ * いま「生きている」エンティティ。`spawnEntity` が足し、`remove()` が外す。
+ * テストから直に push もできる（`{typeId, location, families, dimensionId}` の素の
+ * オブジェクトで足りる。`dimensionId` を省くとどのディメンションからも見える）。
+ */
+export const fakeEntities = [];
+
 function coordKey(location) {
   return `${Math.floor(location.x)},${Math.floor(location.y)},${Math.floor(location.z)}`;
+}
+
+function withinDistance(a, b, maxDistance) {
+  const dx = a.x - b.x;
+  const dy = a.y - b.y;
+  const dz = a.z - b.z;
+  return Math.sqrt(dx * dx + dy * dy + dz * dz) <= maxDistance;
+}
+
+/**
+ * エンティティのごく一部。曲名表示（`bgmjb:bgm_label`）の出し入れを見るために要るぶんだけ。
+ * `remove()` で `fakeEntities` から外れる = 実機で消えたのと同じに見える。
+ */
+export class FakeEntity {
+  constructor(dimension, typeId, location) {
+    this.dimension = dimension;
+    this.dimensionId = dimension ? dimension.id : undefined;
+    this.typeId = typeId;
+    this.location = { x: location.x, y: location.y, z: location.z };
+    this.nameTag = "";
+    /** `getEntities({families})` の絞り込み用。テストから差し替える。 */
+    this.families = [];
+    this._properties = new Map();
+  }
+
+  remove() {
+    const index = fakeEntities.indexOf(this);
+    if (index >= 0) fakeEntities.splice(index, 1);
+  }
+
+  getDynamicProperty(key) {
+    return this._properties.get(key);
+  }
+
+  setDynamicProperty(key, value) {
+    if (value === undefined) this._properties.delete(key);
+    else this._properties.set(key, value);
+  }
+}
+
+/**
+ * ブロック状態のごく一部。見た目（`bgmjb:style`）の切り替えを見るために要るぶんだけ。
+ * 実機と同じく `withState` は**新しい permutation を返す**（元を書き換えない）。
+ */
+export class FakePermutation {
+  constructor(states = {}) {
+    this._states = { ...states };
+  }
+
+  getState(name) {
+    return this._states[name];
+  }
+
+  withState(name, value) {
+    return new FakePermutation({ ...this._states, [name]: value });
+  }
 }
 
 export class FakeBlock {
@@ -15,10 +84,18 @@ export class FakeBlock {
     this.typeId = typeId;
     /** レッドストーン信号。undefined = 「読めない」（コンポーネント無しの実機に対応）。 */
     this.redstonePower = undefined;
+    this.permutation = new FakePermutation();
+    /** setPermutation で例外を投げる（状態を変えられない環境の再現）。 */
+    this.throwOnSetPermutation = false;
   }
 
   getRedstonePower() {
     return this.redstonePower;
+  }
+
+  setPermutation(permutation) {
+    if (this.throwOnSetPermutation) throw new Error("cannot set permutation");
+    this.permutation = permutation;
   }
 }
 
@@ -47,20 +124,67 @@ export class FakeDimension {
   /** テスト用。プレイヤーをこのディメンションの座標に置く。 */
   addPlayer(player, location) {
     player.location = { x: location.x, y: location.y, z: location.z };
+    // 実機の `Player` は自分の居るディメンションを持っている。持たせておかないと、
+    // プレイヤーの位置から天気や周りの敵を見る処理がスタブでは素通りしてしまう。
+    player.dimension = this;
     this._players.push(player);
+    return player;
+  }
+
+  /** テスト用。プレイヤーをこのディメンションから外す（離れた・抜けたの再現）。 */
+  removePlayer(player) {
+    const index = this._players.indexOf(player);
+    if (index >= 0) this._players.splice(index, 1);
+    if (player.dimension === this) player.dimension = undefined;
     return player;
   }
 
   getPlayers(options = {}) {
     const { location, maxDistance } = options;
     if (!location || maxDistance === undefined) return [...this._players];
-    return this._players.filter((player) => {
-      if (!player.location) return false;
-      const dx = player.location.x - location.x;
-      const dy = player.location.y - location.y;
-      const dz = player.location.z - location.z;
-      return Math.sqrt(dx * dx + dy * dy + dz * dz) <= maxDistance;
+    return this._players.filter(
+      (player) => player.location && withinDistance(player.location, location, maxDistance)
+    );
+  }
+
+  /**
+   * `{type}` と `{location, maxDistance, families}` に対応。
+   * `families` は実機と同じで**全部を満たすもの**だけを返す。
+   */
+  getEntities(options = {}) {
+    const { type, location, maxDistance, families } = options;
+    return fakeEntities.filter((entity) => {
+      if (entity.dimensionId !== undefined && entity.dimensionId !== this.id) return false;
+      if (type !== undefined && entity.typeId !== type) return false;
+      if (families !== undefined && !families.every((f) => (entity.families || []).includes(f))) {
+        return false;
+      }
+      if (location !== undefined && maxDistance !== undefined) {
+        if (!entity.location) return false;
+        if (!withinDistance(entity.location, location, maxDistance)) return false;
+      }
+      return true;
     });
+  }
+
+  spawnEntity(typeId, location) {
+    const entity = new FakeEntity(this, typeId, location);
+    fakeEntities.push(entity);
+    return entity;
+  }
+
+  /**
+   * 空へのレイ。**既定は `undefined`（= 何にも当たらない = 空が見えている）**。
+   * 実機でも使えない環境があるので、地下判定は当たらなかったときに
+   * 「地上」へ倒れる形でなければならない。
+   */
+  getBlockFromRay(location, direction, options) {
+    return this._blockFromRay ? this._blockFromRay(location, direction, options) : undefined;
+  }
+
+  /** テスト用。`getBlockFromRay` の戻り値を差し替える。`undefined` で既定へ戻る。 */
+  setBlockFromRay(fn) {
+    this._blockFromRay = fn;
   }
 
   removeBlock(location) {
@@ -88,6 +212,26 @@ export class FakeDimension {
   runCommand(command) {
     commandLog.push({ target: `dimension:${this.id}`, command });
     return { successCount: 1 };
+  }
+
+  /** 演出用。音には関わらないので、出たことだけ観測できれば足りる。 */
+  spawnParticle(id, location) {
+    if (this._throwOnParticle) throw new Error("particle unavailable");
+    particleLog.push({ dimensionId: this.id, id, location: { ...location } });
+  }
+
+  /** テスト用。`spawnParticle` が例外を投げる環境を作る。 */
+  breakParticles(broken = true) {
+    this._throwOnParticle = broken;
+  }
+
+  getWeather() {
+    return this._weather || "Clear";
+  }
+
+  /** テスト用。"Clear" | "Rain" | "Thunder"。 */
+  setWeather(weather) {
+    this._weather = weather;
   }
 }
 
@@ -149,6 +293,9 @@ export class FakePlayer {
     this.onScreenDisplay = {
       setActionBar(text) {
         self.actionBar = text;
+        // 「いま出ている文字」だけだと、書き換わった回数や順番が見えない
+        // （バー表示は毎秒書き換わるので、履歴が要る）。
+        actionBarLog.push({ playerId: self.id, text });
       },
     };
   }
@@ -215,10 +362,17 @@ function createSignal() {
 const worldProperties = new Map();
 const dimensions = new Map();
 
+/** 0〜23999。既定は昼（時刻・天候で曲を変える機能の判定に使う）。 */
+let timeOfDay = 6000;
+
 export const world = {
   getDimension(id) {
     if (!dimensions.has(id)) dimensions.set(id, new FakeDimension(id));
     return dimensions.get(id);
+  },
+  /** 全ディメンションのプレイヤー。拡声器（距離もディメンションも無視）が使う。 */
+  getAllPlayers() {
+    return [...dimensions.values()].flatMap((dimension) => dimension.getPlayers());
   },
   getDynamicProperty(key) {
     return worldProperties.get(key);
@@ -230,9 +384,18 @@ export const world = {
   getDynamicPropertyIds() {
     return [...worldProperties.keys()];
   },
+  getTimeOfDay() {
+    return timeOfDay;
+  },
+  setTimeOfDay(value) {
+    timeOfDay = value;
+  },
   afterEvents: {
     worldLoad: createSignal(),
     playerBreakBlock: createSignal(),
+    // 置いた瞬間。同じ座標に置き直したときに古い記録を引き継がないための後始末を
+    // main.js が購読している。これが無いと購読ごと失敗して、その後始末が未検証になる。
+    playerPlaceBlock: createSignal(),
     blockExplode: createSignal(),
     itemUse: createSignal(),
     playerLeave: createSignal(),
@@ -330,12 +493,26 @@ export async function settle(promise, maxTicks = 200) {
   return wrapped;
 }
 
-/** テスト間で状態を持ち越さないための初期化。 */
+/**
+ * テスト間で状態を持ち越さないための初期化。
+ *
+ * **記録や状態を足したら、必ずここにも足すこと。** 消し忘れると前のテストの状態が
+ * 次のテストへ漏れ、いちばん効かせたい「読み込み直した直後」の判定が
+ * 初回でなくなってテストから触れなくなる（実際に踏んだ）。
+ *
+ * ディメンション単位のもの（置いたブロック・プレイヤー・`setBlockFromRay` の
+ * 差し替え）は `dimensions.clear()` でインスタンスごと捨てるので個別の後始末は要らない。
+ * モジュール単位で持っている `fakeEntities` / `actionBarLog` はここで消すしかない。
+ */
 export function resetStub() {
   commandLog.length = 0;
+  particleLog.length = 0;
+  actionBarLog.length = 0;
+  fakeEntities.length = 0;
   worldProperties.clear();
   dimensions.clear();
   timers.clear();
   system.currentTick = 0;
   mockNowMs = 0;
+  timeOfDay = 6000;
 }

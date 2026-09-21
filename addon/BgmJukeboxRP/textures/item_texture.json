@@ -4,6 +4,9 @@
   "texture_data": {
     "bgmjb_remote": {
       "textures": "textures/items/bgmjb_remote"
+    },
+    "bgmjb_disc": {
+      "textures": "textures/items/bgmjb_disc"
     }
   }
 }

@@ -1,0 +1,27 @@
+{
+  "format_version": "1.20.10",
+  "minecraft:recipe_shaped": {
+    "description": {
+      "identifier": "bgmjb:bgm_jingle"
+    },
+    "tags": ["crafting_table"],
+    "pattern": ["PPP", "PNP", "PPP"],
+    "key": {
+      "P": {
+        "tag": "minecraft:planks"
+      },
+      "N": {
+        "item": "minecraft:noteblock"
+      }
+    },
+    "unlock": [
+      {
+        "item": "minecraft:noteblock"
+      }
+    ],
+    "result": {
+      "item": "bgmjb:bgm_jingle",
+      "count": 1
+    }
+  }
+}

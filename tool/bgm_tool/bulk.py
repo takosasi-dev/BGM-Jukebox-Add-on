@@ -126,6 +126,35 @@ def scan_folder(folder: Path) -> List[Tuple[str, List[Path]]]:
     return [(name, groups[name]) for name in sorted(groups)]
 
 
+def scan_folder_files(folder: Path, recursive: bool = True) -> List[Path]:
+    """フォルダの中の音声ファイルをそのまま列挙する（`scan_folder` と違いカテゴリ分けしない）。
+
+    チェックリスト式の取り込み画面で使う。名前順。
+    """
+    folder = Path(folder)
+    if not folder.is_dir():
+        raise NotADirectoryError(f"フォルダがありません: {folder}")
+
+    pattern = folder.rglob("*") if recursive else folder.glob("*")
+    return sorted(
+        path
+        for path in pattern
+        if path.is_file() and path.suffix.lower() in SUPPORTED_AUDIO_EXTENSIONS
+    )
+
+
+def existing_source_paths(addon) -> set:
+    """登録済みの曲が指す元ファイルのパス（比較用に正規化・小文字化したもの）。
+
+    「このフォルダの中で、もう追加済みなのはどれか」を照合するために使う。
+    """
+    return {
+        str(Path(song.source_file_path).resolve()).lower()
+        for category in addon.categories
+        for song in category.songs
+    }
+
+
 def add_folder(
     db,
     addon,

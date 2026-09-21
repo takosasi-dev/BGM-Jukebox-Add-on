@@ -1,0 +1,18 @@
+{
+  "format_version": "1.10.0",
+  "minecraft:client_entity": {
+    "description": {
+      "identifier": "bgmjb:bgm_label",
+      "materials": {
+        "default": "entity_alphatest"
+      },
+      "textures": {
+        "default": "textures/entity/bgmjb_blank"
+      },
+      "geometry": {
+        "default": "geometry.bgmjb_bgm_label"
+      },
+      "render_controllers": ["controller.render.default"]
+    }
+  }
+}

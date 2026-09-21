@@ -79,6 +79,58 @@ class GenerateTest(BuilderTestCase):
         ):
             self.assertIn(required, members, required)
 
+    def test_the_speaker_and_disc_are_included_in_the_generated_addon(self):
+        """スピーカーとBGMディスク一式がテンプレート同期から漏れていないこと。
+
+        リモコンと同じ理由。定義・レシピ・テクスチャはどれか 1 つ欠けても
+        生成そのものは成功してしまい、実機で「置けない」「アイコンが市松模様」
+        として出る。見た目のバリエーションのテクスチャも、欠けると style を
+        変えた瞬間に市松模様になるだけでエラーが出ないので一緒に見る。
+        """
+        self.add_song(self.addon, self.category, "戦闘曲", "battle.mp3")
+        members = self.members(self.generate().mcaddon_path)
+
+        for required in (
+            "BgmJukeboxBP/blocks/bgm_speaker.json",
+            "BgmJukeboxBP/recipes/bgm_speaker.json",
+            "BgmJukeboxRP/textures/blocks/bgmjb_speaker.png",
+            "BgmJukeboxBP/items/bgm_disc.json",
+            "BgmJukeboxBP/recipes/bgm_disc.json",
+            "BgmJukeboxBP/scripts/disc.js",
+            "BgmJukeboxRP/textures/items/bgmjb_disc.png",
+            "BgmJukeboxRP/textures/blocks/bgmjb_jukebox_dark.png",
+            "BgmJukeboxRP/textures/blocks/bgmjb_jukebox_light.png",
+            "BgmJukeboxRP/textures/blocks/bgmjb_jukebox_brass.png",
+        ):
+            self.assertIn(required, members, required)
+
+    def test_the_area_jingle_broadcaster_and_label_are_included(self):
+        """エリア標・ジングル装置・拡声器・曲名表示が同期から漏れていないこと。
+
+        曲名表示はこのアドオンで初めてのエンティティで、**BP の定義だけあって
+        RP の client_entity が無いと「召喚は成功するのに何も出ない・ログにも
+        エラーが出ない」** という一番気づきにくい壊れ方をする。だから両側を見る。
+        """
+        self.add_song(self.addon, self.category, "戦闘曲", "battle.mp3")
+        members = self.members(self.generate().mcaddon_path)
+
+        for required in (
+            "BgmJukeboxBP/blocks/bgm_area.json",
+            "BgmJukeboxBP/recipes/bgm_area.json",
+            "BgmJukeboxRP/textures/blocks/bgmjb_area.png",
+            "BgmJukeboxBP/blocks/bgm_jingle.json",
+            "BgmJukeboxBP/recipes/bgm_jingle.json",
+            "BgmJukeboxRP/textures/blocks/bgmjb_jingle.png",
+            "BgmJukeboxBP/blocks/bgm_broadcaster.json",
+            "BgmJukeboxBP/recipes/bgm_broadcaster.json",
+            "BgmJukeboxRP/textures/blocks/bgmjb_broadcaster.png",
+            "BgmJukeboxBP/entities/bgm_label.json",
+            "BgmJukeboxRP/entity/bgm_label.entity.json",
+            "BgmJukeboxRP/models/entity/bgm_label.geo.json",
+            "BgmJukeboxRP/textures/entity/bgmjb_blank.png",
+        ):
+            self.assertIn(required, members, required)
+
     def test_ac3_audio_is_ogg_inside_the_resource_pack(self):
         self.add_song(self.addon, self.category, "曲", "track.mp3")
         result = self.generate()

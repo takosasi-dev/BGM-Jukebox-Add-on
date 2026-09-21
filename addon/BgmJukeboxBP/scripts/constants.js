@@ -8,6 +8,58 @@ export const BLOCK_ID = "bgmjb:bgm_jukebox";
 export const ITEM_REMOTE_ID = "bgmjb:bgm_remote";
 
 /**
+ * スピーカー（中継ブロック）。ジュークボックスに繋ぐと、その音をこの位置からも出す。
+ *
+ * 台の「聞こえる範囲」を広げるのとは別の要求で、廊下や複数フロアのように
+ * **形のある範囲**に流したいときに使う。半径を広げるだけでは壁の向こうにも届いてしまうし、
+ * 台を並べると同じ曲が複数地点から鳴って濁る（1人につき1地点しか鳴らさない理由）。
+ */
+export const BLOCK_SPEAKER_ID = "bgmjb:bgm_speaker";
+
+/**
+ * BGMディスク。曲を 1 曲だけ焼いて持ち運べるアイテム。
+ *
+ * メニューを開かずに鳴らせる経路であると同時に、チェストに入る・人に渡せる
+ * 「物としての曲」でもある（マルチで曲を配るのにメニューだと手段が無かった）。
+ */
+export const ITEM_DISC_ID = "bgmjb:bgm_disc";
+
+/**
+ * エリア標。台に**2 個以上**繋ぐと、その全部を囲む直方体が「鳴る範囲」になる。
+ *
+ * 半径（球）では部屋の形に合わせられない。廊下や 1 フロアだけに流したいとき、
+ * 半径を広げると壁の向こうにも届いてしまう。スピーカーは「音の出どころを増やす」
+ * ものなので範囲の形は変えられず、これはその補集合にあたる。
+ * 1 個しか繋がっていなければ箱にならないので、黙って従来の球へ倒す。
+ */
+export const BLOCK_AREA_ID = "bgmjb:bgm_area";
+
+/**
+ * ジングル装置。BGM を**止めずに上へ重ねて**効果音を 1 回だけ鳴らす。
+ *
+ * 今までこのアドオンの音は全部 BGM 扱いで、後着優先で前の音を止めていた。
+ * 店のドアチャイムやダンジョンの警告音のように「BGM の上に短い音を重ねたい」
+ * 経路が無かった。再生状態（`active`）には一切触らない＝止める対象にもならない。
+ */
+export const BLOCK_JINGLE_ID = "bgmjb:bgm_jingle";
+
+/**
+ * 拡声器。台に繋ぐと、その台は**ディメンションを問わず全員**に距離減衰なしで鳴る。
+ *
+ * 聞こえる範囲の上限は 64 ブロックなので、「全員に聞かせる」手段が無かった。
+ * エリア標より強く、両方繋がっていればこちらが勝つ（広いほうが意図として明確）。
+ */
+export const BLOCK_BROADCAST_ID = "bgmjb:bgm_broadcaster";
+
+/**
+ * 台の上に浮かぶ曲名表示。**エンティティ**（ブロックに文字は出せない）。
+ *
+ * 台ごとに既定 OFF。今まで曲名はアクションバーに押した本人へ一度出るだけで、
+ * 「今なにが鳴っているか」を後から来た人が知る手立てが無かった。
+ */
+export const ENTITY_LABEL_ID = "bgmjb:bgm_label";
+
+/**
  * 6-1: ジュークボックス型の到達半径の既定値。
  *
  * 仕様書は 16 固定（曲ごとの可変値にはしない）と定めているが、実運用で
@@ -76,8 +128,52 @@ export const DP_JUKEBOX_RADIUS_PREFIX = "bgmjb:rad|";
 /** ブロックごとのレッドストーン連動の有無。 */
 export const DP_JUKEBOX_REDSTONE_PREFIX = "bgmjb:rs|";
 
-/** ブロックごとの「信号が切れても曲を最後まで鳴らす」の有無。既定は無効（即座に停止）。 */
+/**
+ * ブロックごとの「信号が切れても曲を最後まで鳴らす」の有無。既定は無効（即座に停止）。
+ *
+ * **人が離れたとき（感知）にも同じ設定を使い回す。** 「トリガーが外れたときに
+ * 即切るか畳むか」という問いはレッドストーンでも人の出入りでも同じもので、
+ * 別々に持たせると「レッドストーンは最後まで鳴るのに歩いて離れると切れる」という
+ * 説明しづらい食い違いが起きる。
+ */
 export const DP_JUKEBOX_REDSTONE_FINISH_PREFIX = "bgmjb:rsfin|";
+
+/**
+ * ブロックごとの「人が近づいたら鳴らす」の設定。既定は off。
+ * レッドストーンと同じく、設置しただけのブロックが勝手に鳴り出さないようにする。
+ */
+export const DP_JUKEBOX_SENSOR_PREFIX = "bgmjb:sens|";
+
+/**
+ * ブロックごとの時刻・天候と曲の対応。`"day=<id>,night=<id>,rain=<id>"` の形で 1 キーに収める。
+ * 条件ごとに別キーにすると、3 つ設定しただけでブロック 1 台あたり 3 キー増える。
+ */
+export const DP_JUKEBOX_CONDITION_PREFIX = "bgmjb:cond|";
+
+/**
+ * ブロックごとの音符パーティクルの有無。**既定は出す**（バニラのジュークボックスに合わせる）。
+ * 既定と同じ値は書かない規則なので、「出さない」ときだけキーができる。
+ */
+export const DP_JUKEBOX_PARTICLE_PREFIX = "bgmjb:ptcl|";
+
+/**
+ * ブロックごとの「曲と曲のあいだに空ける秒数」。既定 0（今までどおり切れ目なし）。
+ *
+ * 環境 BGM を流しっぱなしにすると、曲が途切れずに次へ移るので詰まって聞こえる。
+ */
+export const DP_JUKEBOX_GAP_PREFIX = "bgmjb:gap|";
+
+/**
+ * ブロックごとの持ち主（`"<プレイヤーid>|<名前>"`）。設定されている台は本人しか操作できない。
+ *
+ * マルチで人の置いた台を勝手に触られるのを防ぐためのもの。**壊すのは止められない**
+ * （それはこのアドオンの仕事ではなく、ワールドの保護設定の仕事）。
+ * 持ち主が二度と来なくなった台は壊せば記録ごと消えるので、詰みはしない。
+ */
+export const DP_JUKEBOX_OWNER_PREFIX = "bgmjb:own|";
+
+/** ブロックごとの曲名表示の有無。**既定は出さない**ので、出すときだけキーができる。 */
+export const DP_JUKEBOX_LABEL_PREFIX = "bgmjb:lbl|";
 
 /** ブロックごとの連続再生の仕方。 */
 export const DP_JUKEBOX_PLAYLIST_PREFIX = "bgmjb:list|";
@@ -161,11 +257,187 @@ export const JUKEBOX_BLOCK_KEY_PREFIXES = [
   DP_JUKEBOX_SONGLIST_PREFIX,
   DP_JUKEBOX_QUEUE_PREFIX,
   DP_JUKEBOX_VOTE_PREFIX,
+  DP_JUKEBOX_SENSOR_PREFIX,
+  DP_JUKEBOX_CONDITION_PREFIX,
+  DP_JUKEBOX_PARTICLE_PREFIX,
+  DP_JUKEBOX_GAP_PREFIX,
+  DP_JUKEBOX_OWNER_PREFIX,
+  DP_JUKEBOX_LABEL_PREFIX,
 ];
+
+/**
+ * スピーカーが繋がっているジュークボックスの blockKey 文字列。
+ * 持ち主はスピーカー側なので、キーに埋まる座標も**スピーカーの座標**。
+ */
+export const DP_SPEAKER_LINK_PREFIX = "bgmjb:spk|";
+
+/**
+ * スピーカー座標をキーに持つ接頭辞の一覧。
+ *
+ * **`JUKEBOX_BLOCK_KEY_PREFIXES` に混ぜてはいけない。** あちらは「この座標に
+ * ジュークボックスがあるか」で孤立した記録を掃除するので、スピーカーの座標を
+ * 混ぜるとスピーカーが立っているそばから記録を消される。
+ * ジュークボックス側と同じく、**新しくスピーカー単位の記録を足したらここにも足すこと。**
+ */
+export const SPEAKER_BLOCK_KEY_PREFIXES = [DP_SPEAKER_LINK_PREFIX];
+
+/**
+ * エリア標・拡声器の繋ぎ先。スピーカーとまったく同じ持ち方
+ * （持ち主は繋いだ側のブロックで、キーに埋まる座標もそのブロックの座標）。
+ *
+ * **3 つとも別々の一覧にしてある。** 1 つにまとめると、掃除の判定
+ * （「この座標にエリア標があるか」）が他の種類のブロックの記録まで巻き込んで消す。
+ */
+export const DP_AREA_LINK_PREFIX = "bgmjb:area|";
+export const AREA_BLOCK_KEY_PREFIXES = [DP_AREA_LINK_PREFIX];
+
+export const DP_BROADCAST_LINK_PREFIX = "bgmjb:bcst|";
+export const BROADCAST_BLOCK_KEY_PREFIXES = [DP_BROADCAST_LINK_PREFIX];
+
+/**
+ * ジングル装置の設定。台とは無関係に単体で動くので、繋ぎ先は持たない。
+ * ここも**別の一覧**（上と同じ理由）。
+ */
+export const DP_JINGLE_SONG_PREFIX = "bgmjb:jsng|";
+export const DP_JINGLE_RADIUS_PREFIX = "bgmjb:jrad|";
+export const DP_JINGLE_TRIGGER_PREFIX = "bgmjb:jtrg|";
+export const JINGLE_BLOCK_KEY_PREFIXES = [
+  DP_JINGLE_SONG_PREFIX,
+  DP_JINGLE_RADIUS_PREFIX,
+  DP_JINGLE_TRIGGER_PREFIX,
+];
+
+/**
+ * ジングル装置の発火条件。
+ * `off` … 何もしない（既定。置いただけのブロックが鳴り出さないため）
+ * `near` … 人が範囲に**入った瞬間**（出入りのたびに 1 回。立っている間は鳴り続けない）
+ * `redstone` … 信号の**立ち上がり**
+ * `both` … 両方
+ */
+export const JINGLE_TRIGGER_OFF = "off";
+export const JINGLE_TRIGGER_NEAR = "near";
+export const JINGLE_TRIGGER_REDSTONE = "redstone";
+export const JINGLE_TRIGGER_BOTH = "both";
+
+/**
+ * ジングルの届く範囲。台と違って**小さいほうが普通**（ドアの前で鳴らす等）なので、
+ * 既定は 4 ブロックと狭く、1 から選べるようにしてある。
+ */
+export const JINGLE_RADIUS_DEFAULT = 4;
+export const JINGLE_MIN_RADIUS = 1;
+export const JINGLE_MAX_RADIUS = 32;
+
+/**
+ * 人が近づいたときの動き。
+ * `off`  … 何もしない（既定。今までどおり）
+ * `near` … 近づいたら前回の曲を鳴らす（位置のある音。今までと同じ鳴らし方）
+ * `area` … 同上だが距離減衰なしで鳴らす（範囲内のどこにいても同じ音量＝エリアBGM）
+ *
+ * 感知する距離は専用の設定を作らず「聞こえる範囲」をそのまま使う。
+ * 2 つあると「聞こえないのに反応する」「反応しないのに聞こえる」が作れてしまう。
+ */
+export const SENSOR_OFF = "off";
+export const SENSOR_NEAR = "near";
+export const SENSOR_AREA = "area";
+
+/**
+ * 時刻・天候の条件。**天気を時刻より先に見る**（雨の日の夜は「雨」を採る）。
+ * 空を見て分かる変化のほうが、プレイヤーにとって説明がつきやすい。
+ */
+export const CONDITION_RAIN = "rain";
+export const CONDITION_DAY = "day";
+export const CONDITION_NIGHT = "night";
+
+/** 近くに敵が居る。**一番「今まさに」の情報**なので、どの条件よりも優先する。 */
+export const CONDITION_COMBAT = "combat";
+
+/**
+ * 空が見えない（地下・洞窟・屋内）。**個人BGM でしか使えない。**
+ *
+ * 台は動かないので、ある台にとって「地下かどうか」は常に同じ値になり、
+ * 条件として意味を持たない（それなら最初からその曲を選べばよい）。
+ * 動くのはプレイヤーのほうなので、こちらは個人BGM 専用にしてある。
+ */
+export const CONDITION_UNDERGROUND = "under";
+
+/**
+ * 条件の一覧。**配列の並びがそのまま優先順位**（先にあるものが勝つ）。
+ *
+ * `CONDITION_KEYS` … 台（ブロック）で選べるもの
+ * `SOLO_CONDITION_KEYS` … 個人BGM で選べるもの。地下が入るぶんだけ多い
+ */
+export const CONDITION_KEYS = [
+  CONDITION_COMBAT,
+  CONDITION_RAIN,
+  CONDITION_NIGHT,
+  CONDITION_DAY,
+];
+export const SOLO_CONDITION_KEYS = [
+  CONDITION_COMBAT,
+  CONDITION_UNDERGROUND,
+  CONDITION_RAIN,
+  CONDITION_NIGHT,
+  CONDITION_DAY,
+];
+
+/** 敵を探す距離と、敵とみなす family。 */
+export const COMBAT_RADIUS = 16;
+export const MONSTER_FAMILY = "monster";
+
+/**
+ * 「地下」の判定。本来は**空が見えるか**で決めたいので、まず真上へレイを飛ばす。
+ * レイが使えない環境ではこの高さで代用する（ネザーのように常に屋根がある場所では
+ * レイ側が先に当たるので、この値が使われるのは代用のときだけ）。
+ */
+export const UNDERGROUND_MAX_Y = 50;
+export const SKY_RAY_MAX = 320;
+
+/** 夜とみなす時刻の範囲（`world.getTimeOfDay()` は 0〜23999）。 */
+export const NIGHT_START_TIME = 13000;
+export const NIGHT_END_TIME = 23000;
 
 /** プレイヤーごとの個人BGM音量と再生方式。 */
 export const DP_PLAYER_VOLUME = "bgmjb:solo_vol";
 export const DP_PLAYER_SOLO_MODE = "bgmjb:solo_mode";
+
+/**
+ * そのプレイヤーにだけ効くジュークボックス音量の倍率（既定 1.0）。
+ *
+ * 台の音量はブロックごとで「設置した側が決める」形だが、マルチだと
+ * 「自分にはうるさい」を本人が直せる手段が無かった。台ごと・人ごとに持つと
+ * 人数×台数だけキーが増えるので、**人につき 1 つの倍率**を全部の台に掛ける。
+ */
+export const DP_PLAYER_JUKEBOX_VOLUME = "bgmjb:jb_vol";
+
+/**
+ * プレイヤーごとの「個人BGM を条件で変える」割り当て。台側と同じ
+ * `"combat=<id>,under=<id>,..."` の形で 1 キーにまとめる。
+ */
+export const DP_PLAYER_CONDITION = "bgmjb:solo_cond";
+
+/**
+ * プレイヤーごとの「再生中のバーを出すか」。**既定は出さない**ので、出す人にだけキーができる。
+ *
+ * アクションバーは他のアドオンも使う場所なので、既定で毎秒書き換えるのは行儀が悪い。
+ */
+export const DP_PLAYER_PROGRESS = "bgmjb:prog";
+
+/**
+ * 曲ごとの再生回数（ワールドに 1 キー、`"<id>=<回数>,..."`）。
+ *
+ * 曲ごとに別キーにすると曲数ぶんキーが増える。1 キーにまとめても、
+ * 上限（`MAX_TRACKED_PLAY_COUNTS`）を超えたら少ないものから落とすので際限なく伸びない。
+ */
+export const DP_PLAY_COUNTS = "bgmjb:counts";
+export const MAX_TRACKED_PLAY_COUNTS = 200;
+
+/** 曲と曲のあいだに空けられる秒数の上限と刻み。 */
+export const MAX_SONG_GAP_SECONDS = 15;
+export const SONG_GAP_STEP = 1;
+
+/** 再生中のバーの桁数と、曲名表示を浮かべる高さ。 */
+export const PROGRESS_BAR_WIDTH = 10;
+export const LABEL_Y_OFFSET = 1.2;
 
 /** プレイヤーごとのお気に入り曲（曲 id をカンマで並べたもの）。 */
 export const DP_PLAYER_FAVORITES = "bgmjb:favorites";

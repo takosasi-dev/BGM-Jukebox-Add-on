@@ -25,11 +25,37 @@ import {
   DP_JUKEBOX_SONGLIST_PREFIX,
   DP_JUKEBOX_QUEUE_PREFIX,
   DP_JUKEBOX_VOTE_PREFIX,
+  DP_JUKEBOX_SENSOR_PREFIX,
+  DP_JUKEBOX_CONDITION_PREFIX,
+  DP_JUKEBOX_PARTICLE_PREFIX,
+  DP_JUKEBOX_GAP_PREFIX,
+  DP_JUKEBOX_OWNER_PREFIX,
+  DP_JUKEBOX_LABEL_PREFIX,
+  DP_JINGLE_SONG_PREFIX,
+  DP_JINGLE_RADIUS_PREFIX,
+  DP_JINGLE_TRIGGER_PREFIX,
+  JINGLE_BLOCK_KEY_PREFIXES,
+  JINGLE_TRIGGER_OFF,
+  JINGLE_TRIGGER_NEAR,
+  JINGLE_TRIGGER_REDSTONE,
+  JINGLE_TRIGGER_BOTH,
+  JINGLE_RADIUS_DEFAULT,
+  JINGLE_MIN_RADIUS,
+  JINGLE_MAX_RADIUS,
+  MAX_SONG_GAP_SECONDS,
   MAX_PLAYLIST_LENGTH,
   MAX_QUEUE_LENGTH,
   DP_PLAYER_VOLUME,
   DP_PLAYER_SOLO_MODE,
+  DP_PLAYER_JUKEBOX_VOLUME,
   DP_PLAYER_LOOP,
+  DP_PLAYER_CONDITION,
+  DP_PLAYER_PROGRESS,
+  SENSOR_OFF,
+  SENSOR_NEAR,
+  SENSOR_AREA,
+  CONDITION_KEYS,
+  SOLO_CONDITION_KEYS,
   MAX_JUKEBOX_NAME_LENGTH,
   SOLO_MODE_MUSIC,
   SOLO_MODE_PLAYSOUND,
@@ -85,6 +111,12 @@ export function clearJukeboxSettings(dimensionId, location) {
   world.setDynamicProperty(DP_JUKEBOX_SONGLIST_PREFIX + key, undefined);
   world.setDynamicProperty(DP_JUKEBOX_QUEUE_PREFIX + key, undefined);
   world.setDynamicProperty(DP_JUKEBOX_VOTE_PREFIX + key, undefined);
+  world.setDynamicProperty(DP_JUKEBOX_SENSOR_PREFIX + key, undefined);
+  world.setDynamicProperty(DP_JUKEBOX_CONDITION_PREFIX + key, undefined);
+  world.setDynamicProperty(DP_JUKEBOX_PARTICLE_PREFIX + key, undefined);
+  world.setDynamicProperty(DP_JUKEBOX_GAP_PREFIX + key, undefined);
+  world.setDynamicProperty(DP_JUKEBOX_OWNER_PREFIX + key, undefined);
+  world.setDynamicProperty(DP_JUKEBOX_LABEL_PREFIX + key, undefined);
 }
 
 // --- 到達半径 ----------------------------------------------------------------
@@ -150,6 +182,325 @@ export function setRedstoneFinishEnabled(dimensionId, location, enabled) {
     enabled ? true : undefined
   );
   return Boolean(enabled);
+}
+
+// --- 人が近づいたら鳴らす（感知） -------------------------------------------------
+//
+// レッドストーン連動の兄弟。トリガーが「信号」か「人の出入り」かの違いしかないので、
+// 鳴らす曲（前回の曲）も、切れたときに畳むかどうかの設定も、あちらと共用する。
+//
+// 感知する距離は「聞こえる範囲」をそのまま使う。専用の設定を作ると
+// 「反応するのに聞こえない」「聞こえるのに反応しない」という状態を人が作れてしまう。
+
+const SENSOR_MODES = [SENSOR_OFF, SENSOR_NEAR, SENSOR_AREA];
+
+/** 既定は off。設置しただけのブロックが人影で鳴り出さないため（レッドストーンと同じ）。 */
+export function getSensorMode(dimensionId, location) {
+  const value = world.getDynamicProperty(DP_JUKEBOX_SENSOR_PREFIX + blockKey(dimensionId, location));
+  return SENSOR_MODES.indexOf(value) >= 0 ? value : SENSOR_OFF;
+}
+
+export function setSensorMode(dimensionId, location, mode) {
+  const value = SENSOR_MODES.indexOf(mode) >= 0 ? mode : SENSOR_OFF;
+  world.setDynamicProperty(
+    DP_JUKEBOX_SENSOR_PREFIX + blockKey(dimensionId, location),
+    value === SENSOR_OFF ? undefined : value
+  );
+  return value;
+}
+
+export function sensorModeLabel(mode) {
+  if (mode === SENSOR_NEAR) return "鳴らす";
+  if (mode === SENSOR_AREA) return "鳴らす（範囲内どこでも同じ音量）";
+  return "しない";
+}
+
+export const SENSOR_CHOICES = [
+  { value: SENSOR_OFF, label: "しない" },
+  { value: SENSOR_NEAR, label: "鳴らす（近いほど大きい）" },
+  { value: SENSOR_AREA, label: "鳴らす（範囲内どこでも同じ音量）" },
+];
+
+/** 距離減衰なしで鳴らすモードか。playback 側が鳴らし方を選ぶのに使う。 */
+export function isAreaMode(mode) {
+  return mode === SENSOR_AREA;
+}
+
+// --- 時刻・天候で曲を変える --------------------------------------------------------
+//
+// 保存は 1 キーに `"rain=<id>,day=<id>,night=<id>"`。条件ごとに別キーにすると、
+// 3 つ設定しただけで台 1 つあたり 3 キー増える（プレイリストを 1 キーにしたのと同じ理由）。
+//
+// **評価するのは曲の切れ目と鳴らし始めだけ。** 鳴っている曲を夜になった瞬間に
+// 切り替えると、その場に居る人には「勝手に止まった」としか見えない。
+
+// 台（ワールド動的プロパティ）と個人BGM（プレイヤー動的プロパティ）で、持ち主と
+// 選べる条件が違うだけで形はまったく同じなので、読み書きは共用にしてある。
+
+function readConditionMap(holder, key, allowed) {
+  const value = holder.getDynamicProperty(key);
+  const map = {};
+  if (typeof value !== "string" || value.length === 0) return map;
+  for (const pair of value.split(",")) {
+    const index = pair.indexOf("=");
+    if (index <= 0) continue;
+    const condition = pair.slice(0, index);
+    const songId = pair.slice(index + 1);
+    if (allowed.indexOf(condition) >= 0 && songId.length > 0) map[condition] = songId;
+  }
+  return map;
+}
+
+function writeConditionSong(holder, key, allowed, condition, songId) {
+  const map = readConditionMap(holder, key, allowed);
+  if (allowed.indexOf(condition) < 0) return map;
+  if (typeof songId === "string" && songId.length > 0) map[condition] = songId;
+  else delete map[condition];
+
+  // 並びを一覧に固定しておくと、同じ設定なら常に同じ文字列になる。
+  const parts = allowed.filter((name) => map[name]).map((name) => `${name}=${map[name]}`);
+  holder.setDynamicProperty(key, parts.length === 0 ? undefined : parts.join(","));
+  return map;
+}
+
+/** 設定されている条件と曲 id の対応。設定が無ければ空のオブジェクト。 */
+export function getConditionSongs(dimensionId, location) {
+  return readConditionMap(
+    world,
+    DP_JUKEBOX_CONDITION_PREFIX + blockKey(dimensionId, location),
+    CONDITION_KEYS
+  );
+}
+
+/** 1 つの条件に曲を割り当てる。songId に undefined を渡すとその条件を消す。 */
+export function setConditionSong(dimensionId, location, condition, songId) {
+  return writeConditionSong(
+    world,
+    DP_JUKEBOX_CONDITION_PREFIX + blockKey(dimensionId, location),
+    CONDITION_KEYS,
+    condition,
+    songId
+  );
+}
+
+/** 条件が 1 つでも設定されているか。UI の表示と、切れ目での判定の早期脱出に使う。 */
+export function hasConditionSongs(dimensionId, location) {
+  return Object.keys(getConditionSongs(dimensionId, location)).length > 0;
+}
+
+/**
+ * 個人BGM の条件。台と違って「地下」が選べる（`SOLO_CONDITION_KEYS`）。
+ *
+ * 台は動かないので、その台にとって「地下かどうか」は常に同じ値になり条件にならない。
+ * 動くのはプレイヤーのほうなので、地下はここでだけ意味を持つ。
+ */
+export function getSoloConditionSongs(player) {
+  return readConditionMap(player, DP_PLAYER_CONDITION, SOLO_CONDITION_KEYS);
+}
+
+export function setSoloConditionSong(player, condition, songId) {
+  return writeConditionSong(player, DP_PLAYER_CONDITION, SOLO_CONDITION_KEYS, condition, songId);
+}
+
+export function hasSoloConditionSongs(player) {
+  return Object.keys(getSoloConditionSongs(player)).length > 0;
+}
+
+// --- 音符パーティクル ------------------------------------------------------------
+
+/** 既定は出す（バニラのジュークボックスに合わせる）。うるさければ切れる。 */
+export function getParticleEnabled(dimensionId, location) {
+  return (
+    world.getDynamicProperty(DP_JUKEBOX_PARTICLE_PREFIX + blockKey(dimensionId, location)) !== false
+  );
+}
+
+export function setParticleEnabled(dimensionId, location, enabled) {
+  // 既定が true なので、「出さない」ときだけ値を残す。
+  world.setDynamicProperty(
+    DP_JUKEBOX_PARTICLE_PREFIX + blockKey(dimensionId, location),
+    enabled ? undefined : false
+  );
+  return Boolean(enabled);
+}
+
+// --- 曲と曲のあいだ ---------------------------------------------------------------
+//
+// 既定 0（今までどおり切れ目なしで次へ移る）。環境 BGM のように流しっぱなしにする
+// 用途だと、曲が詰まって聞こえるので間を空けたくなる。
+
+export function clampSongGap(value) {
+  if (typeof value !== "number" || !Number.isFinite(value)) return 0;
+  return Math.min(MAX_SONG_GAP_SECONDS, Math.max(0, Math.round(value)));
+}
+
+export function getSongGapSeconds(dimensionId, location) {
+  const value = world.getDynamicProperty(DP_JUKEBOX_GAP_PREFIX + blockKey(dimensionId, location));
+  return typeof value === "number" && Number.isFinite(value) ? clampSongGap(value) : 0;
+}
+
+export function setSongGapSeconds(dimensionId, location, seconds) {
+  const value = clampSongGap(seconds);
+  world.setDynamicProperty(
+    DP_JUKEBOX_GAP_PREFIX + blockKey(dimensionId, location),
+    value === 0 ? undefined : value
+  );
+  return value;
+}
+
+// --- 台のロック -----------------------------------------------------------------
+//
+// マルチで人の置いた台を勝手に触られるのを防ぐ。**壊すのは止められない**
+// （それはワールドの保護設定の仕事で、このアドオンが半端に真似ると
+//  「壊せないと思って油断する」ほうが危ない）。
+// ロックした本人が二度と来なくなっても、壊せば記録ごと消えるので詰みはしない。
+
+/** ロックしている人。掛かっていなければ undefined。 */
+export function getJukeboxOwner(dimensionId, location) {
+  const value = world.getDynamicProperty(DP_JUKEBOX_OWNER_PREFIX + blockKey(dimensionId, location));
+  if (typeof value !== "string" || value.length === 0) return undefined;
+  const index = value.indexOf("|");
+  // 名前は表示のためだけに一緒に持つ（id だけだと「誰がロックしたか」を出せない）。
+  if (index < 0) return { id: value, name: value };
+  return { id: value.slice(0, index), name: value.slice(index + 1) || value.slice(0, index) };
+}
+
+/** player に undefined を渡すとロックを外す。 */
+export function setJukeboxOwner(dimensionId, location, player) {
+  const key = DP_JUKEBOX_OWNER_PREFIX + blockKey(dimensionId, location);
+  if (!player || !player.id) {
+    world.setDynamicProperty(key, undefined);
+    return undefined;
+  }
+  const name = sanitizeJukeboxName(player.name || "") || String(player.id);
+  world.setDynamicProperty(key, `${player.id}|${name}`);
+  return { id: player.id, name };
+}
+
+/**
+ * この人がこの台を操作してよいか。ロックが掛かっていなければ誰でもよい。
+ *
+ * **判定できないときは通す。** プレイヤーオブジェクトが取れないような場面で
+ * 一律に断ると、ロックを掛けていない台まで触れなくなる。
+ */
+export function canOperateJukebox(dimensionId, location, player) {
+  const owner = getJukeboxOwner(dimensionId, location);
+  if (!owner) return true;
+  if (!player || !player.id) return true;
+  return owner.id === player.id;
+}
+
+// --- 曲名表示 ------------------------------------------------------------------
+
+/** 既定は出さない。エンティティを増やす機能なので、欲しい人だけが入れる形にする。 */
+export function getLabelEnabled(dimensionId, location) {
+  return (
+    world.getDynamicProperty(DP_JUKEBOX_LABEL_PREFIX + blockKey(dimensionId, location)) === true
+  );
+}
+
+export function setLabelEnabled(dimensionId, location, enabled) {
+  world.setDynamicProperty(
+    DP_JUKEBOX_LABEL_PREFIX + blockKey(dimensionId, location),
+    enabled ? true : undefined
+  );
+  return Boolean(enabled);
+}
+
+// --- 再生中のバー ----------------------------------------------------------------
+
+/**
+ * 既定は出さない。アクションバーは他のアドオンも使う場所なので、
+ * 頼まれてもいないのに毎秒書き換えるのは行儀が悪い。
+ */
+export function getProgressEnabled(player) {
+  return player.getDynamicProperty(DP_PLAYER_PROGRESS) === true;
+}
+
+export function setProgressEnabled(player, enabled) {
+  player.setDynamicProperty(DP_PLAYER_PROGRESS, enabled ? true : undefined);
+  return Boolean(enabled);
+}
+
+// --- ジングル装置 ----------------------------------------------------------------
+//
+// 台とは無関係に単体で動くブロック。BGM を止めずに短い音を 1 回重ねる。
+
+export function getJingleSongId(dimensionId, location) {
+  const value = world.getDynamicProperty(DP_JINGLE_SONG_PREFIX + blockKey(dimensionId, location));
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+export function setJingleSongId(dimensionId, location, songId) {
+  world.setDynamicProperty(
+    DP_JINGLE_SONG_PREFIX + blockKey(dimensionId, location),
+    typeof songId === "string" && songId.length > 0 ? songId : undefined
+  );
+  return songId;
+}
+
+export function clampJingleRadius(value) {
+  if (typeof value !== "number" || !Number.isFinite(value)) return JINGLE_RADIUS_DEFAULT;
+  return Math.min(JINGLE_MAX_RADIUS, Math.max(JINGLE_MIN_RADIUS, Math.round(value)));
+}
+
+export function getJingleRadius(dimensionId, location) {
+  const value = world.getDynamicProperty(DP_JINGLE_RADIUS_PREFIX + blockKey(dimensionId, location));
+  return typeof value === "number" && Number.isFinite(value)
+    ? clampJingleRadius(value)
+    : JINGLE_RADIUS_DEFAULT;
+}
+
+export function setJingleRadius(dimensionId, location, radius) {
+  const value = clampJingleRadius(radius);
+  world.setDynamicProperty(
+    DP_JINGLE_RADIUS_PREFIX + blockKey(dimensionId, location),
+    value === JINGLE_RADIUS_DEFAULT ? undefined : value
+  );
+  return value;
+}
+
+const JINGLE_TRIGGERS = [
+  JINGLE_TRIGGER_OFF,
+  JINGLE_TRIGGER_NEAR,
+  JINGLE_TRIGGER_REDSTONE,
+  JINGLE_TRIGGER_BOTH,
+];
+
+/** 既定は off。置いただけのブロックが鳴り出さないため（レッドストーン連動と同じ）。 */
+export function getJingleTrigger(dimensionId, location) {
+  const value = world.getDynamicProperty(DP_JINGLE_TRIGGER_PREFIX + blockKey(dimensionId, location));
+  return JINGLE_TRIGGERS.indexOf(value) >= 0 ? value : JINGLE_TRIGGER_OFF;
+}
+
+export function setJingleTrigger(dimensionId, location, trigger) {
+  const value = JINGLE_TRIGGERS.indexOf(trigger) >= 0 ? trigger : JINGLE_TRIGGER_OFF;
+  world.setDynamicProperty(
+    DP_JINGLE_TRIGGER_PREFIX + blockKey(dimensionId, location),
+    value === JINGLE_TRIGGER_OFF ? undefined : value
+  );
+  return value;
+}
+
+export function jingleTriggerLabel(trigger) {
+  if (trigger === JINGLE_TRIGGER_NEAR) return "人が入ったら";
+  if (trigger === JINGLE_TRIGGER_REDSTONE) return "信号が入ったら";
+  if (trigger === JINGLE_TRIGGER_BOTH) return "人か信号が入ったら";
+  return "鳴らさない";
+}
+
+export const JINGLE_TRIGGER_CHOICES = [
+  { value: JINGLE_TRIGGER_OFF, label: "鳴らさない" },
+  { value: JINGLE_TRIGGER_NEAR, label: "人が入ったら" },
+  { value: JINGLE_TRIGGER_REDSTONE, label: "信号が入ったら" },
+  { value: JINGLE_TRIGGER_BOTH, label: "人か信号が入ったら" },
+];
+
+export function clearJingleSettings(dimensionId, location) {
+  const key = blockKey(dimensionId, location);
+  for (const prefix of JINGLE_BLOCK_KEY_PREFIXES) {
+    world.setDynamicProperty(prefix + key, undefined);
+  }
 }
 
 // --- 連続再生 ------------------------------------------------------------------
@@ -457,6 +808,23 @@ export function setSoloMode(player, mode) {
     DP_PLAYER_SOLO_MODE,
     value === DEFAULT_SOLO_MODE ? undefined : value
   );
+}
+
+/**
+ * プレイヤーごとのジュークボックス音量の倍率（既定 1.0）。
+ *
+ * 台の音量（ブロックごと）とは掛け合わせる関係で、置き換えではない。
+ * 台の側は「設置した人が決める全体の大きさ」、こちらは「自分にはうるさい」を
+ * 本人が下げるためのもの。0% にすると自分にだけ聞こえなくなる。
+ */
+export function getPlayerJukeboxVolume(player) {
+  return readNumber(player, DP_PLAYER_JUKEBOX_VOLUME, 1);
+}
+
+export function setPlayerJukeboxVolume(player, value) {
+  const volume = clampVolume(value);
+  player.setDynamicProperty(DP_PLAYER_JUKEBOX_VOLUME, volume === 1 ? undefined : volume);
+  return volume;
 }
 
 /** 曲データの音量と、ゲーム内で設定された音量を掛け合わせた実効音量。 */

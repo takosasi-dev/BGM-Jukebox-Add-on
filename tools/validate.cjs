@@ -194,10 +194,12 @@ function checkBlocks(terrainTextures, geometries) {
       }
     });
 
-    // ジオメトリ参照
+    // ジオメトリ参照。
+    // minecraft:geometry.full_block などのバニラ形状はゲーム側が持っているので
+    // RP の models/blocks には存在しない。ここで弾くと使えなくなるため除外する。
     const geometry = components["minecraft:geometry"];
     const geometryId = typeof geometry === "string" ? geometry : geometry && geometry.identifier;
-    if (geometryId && !geometries.has(geometryId)) {
+    if (geometryId && !geometryId.startsWith("minecraft:geometry.") && !geometries.has(geometryId)) {
       fail(`${rel(full)}: ジオメトリ "${geometryId}" が RP に存在しません。`);
     }
 
@@ -266,6 +268,90 @@ function checkItems(itemTextures) {
 
     if (!components["minecraft:display_name"]) {
       warn(`${rel(full)}: minecraft:display_name がありません。`);
+    }
+  }
+  return identifiers;
+}
+
+// --- エンティティ定義 ----------------------------------------------------------
+
+/**
+ * エンティティ。BP 側だけ書いて RP の client_entity を忘れると、召喚はできるのに
+ * 見た目も名札も出ない形で表面化する（ログにもエラーが出ない）。
+ * 実機で動いている L:\アイテム輸送パイプアドオン / L:\統合駆動系アドオン と同じ構成
+ * （BP entities/ + RP entity/ + RP models/entity/）を前提に検査する。
+ */
+function checkEntities() {
+  const bpDir = path.join(BP, "entities");
+  const rpDir = path.join(RP, "entity");
+
+  const clientEntities = new Map();
+  if (exists(rpDir)) {
+    for (const file of fs.readdirSync(rpDir).filter((f) => f.endsWith(".json"))) {
+      const full = path.join(rpDir, file);
+      const desc = (readJson(full)["minecraft:client_entity"] || {}).description;
+      if (!desc || !desc.identifier) {
+        fail(`${rel(full)}: minecraft:client_entity.description.identifier がありません。`);
+        continue;
+      }
+      clientEntities.set(desc.identifier, { file: full, desc });
+    }
+  }
+
+  // エンティティのジオメトリはブロックのものと**別に**集める。
+  // 一つの集合にまとめると、ブロックがエンティティのジオメトリを指しても通ってしまう。
+  const entityGeometries = new Set();
+  const geoDir = path.join(RP, "models", "entity");
+  if (exists(geoDir)) {
+    for (const file of fs.readdirSync(geoDir).filter((f) => f.endsWith(".json"))) {
+      const full = path.join(geoDir, file);
+      for (const geo of readJson(full)["minecraft:geometry"] || []) {
+        const id = geo.description && geo.description.identifier;
+        if (!id) {
+          fail(`${rel(full)}: description.identifier がありません。`);
+          continue;
+        }
+        entityGeometries.add(id);
+      }
+    }
+  }
+
+  for (const [, { file, desc }] of clientEntities) {
+    for (const ref of Object.values(desc.textures || {})) {
+      if (typeof ref !== "string") continue;
+      if (!exists(path.join(RP, `${ref}.png`))) {
+        fail(`${rel(file)}: textures が参照する ${ref}.png がありません。`);
+      }
+    }
+    for (const geoId of Object.values(desc.geometry || {})) {
+      // バニラのジオメトリ（geometry.humanoid など）も指せるので、
+      // RP に無いというだけでは落とさない。
+      if (typeof geoId === "string" && !entityGeometries.has(geoId)) {
+        warn(
+          `${rel(file)}: ジオメトリ "${geoId}" が RP の models/entity にありません` +
+            `（バニラ形状を指しているなら無視して構いません）。`
+        );
+      }
+    }
+  }
+
+  const identifiers = [];
+  if (!exists(bpDir)) return identifiers;
+  for (const file of fs.readdirSync(bpDir).filter((f) => f.endsWith(".json"))) {
+    const full = path.join(bpDir, file);
+    const entity = readJson(full)["minecraft:entity"];
+    if (!entity) {
+      fail(`${rel(full)}: minecraft:entity がありません。`);
+      continue;
+    }
+    const id = entity.description && entity.description.identifier;
+    if (!id) {
+      fail(`${rel(full)}: description.identifier がありません。`);
+      continue;
+    }
+    identifiers.push(id);
+    if (!clientEntities.has(id)) {
+      fail(`${rel(full)}: RP に "${id}" の client_entity がありません（見た目も名札も出ません）。`);
     }
   }
   return identifiers;
@@ -622,6 +708,7 @@ function main() {
   checkGeometryTextureSize();
   const blockIdentifiers = checkBlocks(terrainTextures, geometries);
   const itemIdentifiers = checkItems(itemTextures);
+  checkEntities();
   checkTexts(blockIdentifiers, itemIdentifiers);
   checkRecipes([...blockIdentifiers, ...itemIdentifiers]);
   checkSoundsAndCatalog();

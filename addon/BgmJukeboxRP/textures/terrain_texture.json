@@ -6,6 +6,27 @@
   "texture_data": {
     "bgmjb_jukebox": {
       "textures": "textures/blocks/bgmjb_jukebox"
+    },
+    "bgmjb_jukebox_dark": {
+      "textures": "textures/blocks/bgmjb_jukebox_dark"
+    },
+    "bgmjb_jukebox_light": {
+      "textures": "textures/blocks/bgmjb_jukebox_light"
+    },
+    "bgmjb_jukebox_brass": {
+      "textures": "textures/blocks/bgmjb_jukebox_brass"
+    },
+    "bgmjb_speaker": {
+      "textures": "textures/blocks/bgmjb_speaker"
+    },
+    "bgmjb_area": {
+      "textures": "textures/blocks/bgmjb_area"
+    },
+    "bgmjb_jingle": {
+      "textures": "textures/blocks/bgmjb_jingle"
+    },
+    "bgmjb_broadcaster": {
+      "textures": "textures/blocks/bgmjb_broadcaster"
     }
   }
 }

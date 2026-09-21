@@ -3,5 +3,21 @@
   "bgmjb:bgm_jukebox": {
     "sound": "wood",
     "textures": "bgmjb_jukebox"
+  },
+  "bgmjb:bgm_speaker": {
+    "sound": "wood",
+    "textures": "bgmjb_speaker"
+  },
+  "bgmjb:bgm_area": {
+    "sound": "wood",
+    "textures": "bgmjb_area"
+  },
+  "bgmjb:bgm_jingle": {
+    "sound": "wood",
+    "textures": "bgmjb_jingle"
+  },
+  "bgmjb:bgm_broadcaster": {
+    "sound": "metal",
+    "textures": "bgmjb_broadcaster"
   }
 }
