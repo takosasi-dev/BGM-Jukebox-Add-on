@@ -303,7 +303,8 @@ class MainWindow(ttk.Frame):
             ("loop", "ループ", 60, "center"),
             ("volume", "音量", 60, "e"),
             # 波形編集が入っているか。入れた本人でも一覧で見えないと忘れる。
-            ("edited", "編集", 50, "center"),
+            # イントロ（イ）と歌詞（詞）も同じ列に出すので、そのぶん広げてある。
+            ("edited", "編集", 84, "center"),
             # 素材そのものの大きさ。正規化を掛ける前に「どれが浮いているか」を見る。
             ("loudness", "LUFS", 70, "e"),
         ):
@@ -590,9 +591,14 @@ class MainWindow(ttk.Frame):
                     "○" if song.loop else "",
                     f"{song.volume:.2f}",
                     # 区間だけなら ✂、EQ も掛かっていれば両方見せる。
+                    # **イントロと歌詞もここに出す。** どの曲へ入れたかは
+                    # 一覧で見えないと覚えていられず、同じ曲を二度開くことになる
+                    # （音源エディタを開くまで分からない状態にしない）。
                     ("✂" if song.has_edits() else "")
                     + ("🎛" if song.has_equalizer() else "")
-                    + ("🎚" if song.has_effects() else ""),
+                    + ("🎚" if song.has_effects() else "")
+                    + ("イ" if song.has_intro() else "")
+                    + ("詞" if (song.lyrics or "").strip() else ""),
                     "－" if song.loudness_lufs is None else f"{song.loudness_lufs:.1f}",
                 ),
                 tags=("loud_outlier",) if song.id in outliers else (),

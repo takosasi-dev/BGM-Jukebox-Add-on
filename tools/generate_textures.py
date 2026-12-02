@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""BGM ジュークボックスブロックのテクスチャアトラスとパックアイコンを生成する。
+"""BGM ジュークボックスブロックのテクスチャアトラスを生成し、パックアイコン(tools/art/pack_icon.png)を写す。
 
 ブロックのジオメトリ (`BgmJukeboxRP/models/blocks/bgm_jukebox.geo.json`) は
 Box UV (Blockbench の "Box UV" モード) を使っている。Box UV は
@@ -150,6 +150,13 @@ TEXTURE_SHA256 = {
     "bgmjb_area": "dbd2f575ae98508d2ed60334a42d4ab1b93241618ab33e9acd1637a58c0b512e",
     "bgmjb_jingle": "64edeba410822272eef4fd62ee0aebda6c81e7279441f5fd103a2bc8d89ef395",
     "bgmjb_broadcaster": "4165e1884fcc2766303f17d468665e47c420fc5bba992c3966ab5e4097a4fcfc",
+    "bgmjb_selector": "3aa41f7a0e1894b112f0b5b54cfe0b3550c8eb3eb344f421a6ee6e3557f5313a",
+    "bgmjb_selector_front": "56187c5aba91575dcc0e8913a236126dc4183395bd82860142d978fc85c6ceb7",
+    "bgmjb_mute": "e753321b061f359221e273c3ba7f22dbcce27edfe72eb7a72772a8a86d94d588",
+    "bgmjb_shelf": "0405c61cfdb149b717a1e4aba1553ede0a49a5f0476f8024a2a74377b26a980e",
+    "bgmjb_shelf_top": "a16992e9c56406a8da3c305b28c18b1f2da84e3630d1c474e2813bf564f0dc59",
+    "bgmjb_amp": "f6d72a719870f26a517f846c304c1749e06a684d6c032cc7c5444fc2cd065d95",
+    "bgmjb_mic": "f27423782ddb8d346fa1c8f980d4fb6a16cfa494de9f6895a4f020f81d11a871",
     "bgmjb_blank": "df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119",
 }
 
@@ -405,6 +412,204 @@ def build_broadcaster_texture() -> Image.Image:
     return img
 
 
+# --- 選曲装置（bgmjb:bgm_selector）--------------------------------------------
+# スピーカー・拡声器と同じ金属の枠色を使い、「音の機械の仲間」だと分かるようにする。
+SELECTOR_VENT = (38, 38, 44, 255)
+SELECTOR_SCREEN = (16, 34, 36, 255)
+SELECTOR_SCREEN_LINE = AREA_MARK
+SELECTOR_BTN_STOP = (206, 80, 68, 255)
+SELECTOR_BTN_PLAY = (96, 200, 116, 255)
+SELECTOR_BTN_NEXT = (240, 200, 110, 255)
+
+
+def metal_case(draw) -> None:
+    """スピーカー・拡声器と共通の金属枠（縁・光・四隅のビス）。16x16 前提。"""
+    draw.rectangle([0, 0, 15, 15], outline=SPEAKER_EDGE)
+    draw.line([(1, 1), (14, 1)], fill=SPEAKER_FRAME_LIGHT)
+    draw.line([(1, 1), (1, 14)], fill=SPEAKER_FRAME_LIGHT)
+    for point in ((2, 2), (13, 2), (2, 13), (13, 13)):
+        draw.point(point, fill=BRASS)
+
+
+def build_selector_texture() -> Image.Image:
+    """16x16。選曲装置の側面・上下（正面以外の 5 面）。放熱スリットだけの素っ気ない面。"""
+    img = Image.new("RGBA", (16, 16), SPEAKER_FRAME)
+    draw = ImageDraw.Draw(img)
+    metal_case(draw)
+    for x in (5, 7, 9, 11):
+        draw.line([(x, 4), (x, 11)], fill=SELECTOR_VENT)
+    return img
+
+
+def build_selector_front_texture() -> Image.Image:
+    """16x16。選曲装置の正面。曲名の窓 + 3 つのボタン + 2 つのつまみ。
+
+    ボタンの色は動作に揃えてある（赤=止める / 緑=鳴らす / 黄=次へ）。
+    """
+    img = Image.new("RGBA", (16, 16), SPEAKER_FRAME)
+    draw = ImageDraw.Draw(img)
+    metal_case(draw)
+
+    # 曲名の窓
+    draw.rectangle([3, 3, 12, 6], fill=SELECTOR_SCREEN, outline=SPEAKER_EDGE)
+    draw.line([(4, 4), (8, 4)], fill=SELECTOR_SCREEN_LINE)
+    draw.line([(4, 5), (10, 5)], fill=AREA_MARK_DIM)
+
+    # ボタン 3 つ
+    for x, color in ((3, SELECTOR_BTN_STOP), (7, SELECTOR_BTN_PLAY), (11, SELECTOR_BTN_NEXT)):
+        draw.rectangle([x, 8, x + 1, 9], fill=color)
+        draw.point((x, 8), fill=(255, 255, 255, 255))
+
+    # つまみ 2 つ
+    for x in (4, 10):
+        draw.rectangle([x, 11, x + 1, 12], fill=KNOB)
+        draw.point((x + 1, 12), fill=KNOB_DARK)
+    return img
+
+
+# --- 消音標（bgmjb:bgm_mute）--------------------------------------------------
+# エリア標と同じ形（四隅の L 字 + 中央の印）で、色だけ赤。「範囲を指す標だが逆の働き」。
+MUTE_BASE = (56, 44, 44, 255)
+MUTE_BASE_LIGHT = (84, 68, 68, 255)
+MUTE_EDGE = (28, 20, 20, 255)
+MUTE_MARK = (226, 96, 84, 255)
+MUTE_MARK_DIM = (132, 52, 46, 255)
+
+
+def build_mute_texture() -> Image.Image:
+    """16x16。向きを持たないブロックなので 6 面同じ。
+
+    エリア標（青緑・中央に光点）の対。こちらは赤で、中央は光点ではなく横棒
+    （「鳴らさない」の印）。並べたときに一目で逆だと分かることを優先した。
+    """
+    img = Image.new("RGBA", (16, 16), MUTE_BASE)
+    draw = ImageDraw.Draw(img)
+    draw.rectangle([0, 0, 15, 15], outline=MUTE_EDGE)
+    draw.line([(1, 1), (14, 1)], fill=MUTE_BASE_LIGHT)
+    draw.line([(1, 1), (1, 14)], fill=MUTE_BASE_LIGHT)
+
+    # 四隅の L 字ブラケット（エリア標とまったく同じ座標）
+    for x0, y0, dx, dy in ((3, 3, 1, 1), (12, 3, -1, 1), (3, 12, 1, -1), (12, 12, -1, -1)):
+        draw.line([(x0, y0), (x0 + dx * 3, y0)], fill=MUTE_MARK)
+        draw.line([(x0, y0), (x0, y0 + dy * 3)], fill=MUTE_MARK)
+        draw.point((x0 + dx, y0 + dy), fill=MUTE_MARK_DIM)
+
+    # 中央の横棒（消音の印）
+    draw.rectangle([5, 7, 10, 8], fill=MUTE_MARK)
+    draw.line([(5, 7), (10, 7)], fill=(252, 200, 190, 255))
+    return img
+
+
+# --- レコード棚（bgmjb:bgm_shelf・飾り）---------------------------------------
+SHELF_SPINES = (
+    (188, 74, 66, 255),
+    (222, 196, 130, 255),
+    (72, 122, 176, 255),
+    (96, 160, 104, 255),
+    (168, 112, 190, 255),
+    (208, 140, 70, 255),
+)
+
+
+def build_shelf_texture() -> Image.Image:
+    """16x16。棚板 1 枚で上下 2 段、レコードの背表紙が並んでいる面（側面 4 面）。"""
+    rng = random.Random(20260930)
+    img = Image.new("RGBA", (16, 16), WOOD_MID)
+    draw = ImageDraw.Draw(img)
+    wood_grain(draw, (0, 0, 16, 16), rng)
+
+    for top, bottom in ((2, 6), (10, 14)):
+        fill(draw, (2, top, 12, bottom - top + 1), WOOD_DARK)
+        for i, x in enumerate(range(2, 14)):
+            if x % 2 == 1:
+                draw.line([(x, top), (x, bottom)], fill=WOOD_EDGE)
+                continue
+            color = SHELF_SPINES[(i // 2) % len(SHELF_SPINES)]
+            draw.line([(x, top), (x, bottom)], fill=color)
+            draw.point((x, top), fill=WOOD_EDGE)
+
+    # 棚板と外枠
+    draw.line([(1, 8), (14, 8)], fill=WOOD_LIGHT)
+    draw.line([(1, 9), (14, 9)], fill=WOOD_DARK)
+    draw.rectangle([0, 0, 15, 15], outline=WOOD_EDGE)
+    return img
+
+
+def build_shelf_top_texture() -> Image.Image:
+    """16x16。レコード棚の天板・底板。木目だけ（背表紙が天面に出ると変なので分けた）。"""
+    rng = random.Random(20260931)
+    img = Image.new("RGBA", (16, 16), WOOD_MID)
+    draw = ImageDraw.Draw(img)
+    wood_grain(draw, (0, 0, 16, 16), rng)
+    draw.rectangle([0, 0, 15, 15], outline=WOOD_EDGE)
+    draw.rectangle([2, 2, 13, 13], outline=WOOD_DARK)
+    return img
+
+
+# --- アンプ（bgmjb:bgm_amp・飾り）---------------------------------------------
+AMP_TOLEX = (44, 36, 32, 255)
+AMP_TOLEX_EDGE = (22, 18, 16, 255)
+AMP_PANEL = (120, 96, 52, 255)
+AMP_CLOTH = (78, 68, 58, 255)
+AMP_CLOTH_DARK = (56, 48, 42, 255)
+
+
+def build_amp_texture() -> Image.Image:
+    """16x16。上にコントロールパネル、下にサランネット。6 面同じ（飾りなので向き無し）。"""
+    img = Image.new("RGBA", (16, 16), AMP_TOLEX)
+    draw = ImageDraw.Draw(img)
+    draw.rectangle([0, 0, 15, 15], outline=AMP_TOLEX_EDGE)
+
+    # コントロールパネルとつまみ 4 つ
+    draw.rectangle([2, 2, 13, 4], fill=AMP_PANEL, outline=AMP_TOLEX_EDGE)
+    for x in (4, 7, 10, 12):
+        draw.point((x, 3), fill=KNOB)
+
+    # サランネット（市松の織り）
+    for y in range(7, 14):
+        for x in range(2, 14):
+            draw.point((x, y), fill=AMP_CLOTH if (x + y) % 2 == 0 else AMP_CLOTH_DARK)
+    draw.rectangle([2, 7, 13, 13], outline=AMP_TOLEX_EDGE)
+
+    # 四隅の金具
+    for point in ((1, 1), (14, 1), (1, 14), (14, 14)):
+        draw.point(point, fill=BRASS)
+    return img
+
+
+# --- スタンドマイク（bgmjb:bgm_mic・飾り）-------------------------------------
+MIC_BG = (36, 38, 44, 255)
+MIC_BG_EDGE = (20, 21, 25, 255)
+MIC_STAND = (150, 152, 160, 255)
+MIC_STAND_DARK = (96, 98, 106, 255)
+MIC_HEAD = (86, 88, 96, 255)
+MIC_MESH = (170, 172, 180, 255)
+
+
+def build_mic_texture() -> Image.Image:
+    """16x16。暗い背景に銀のスタンドとマイク。6 面同じ（飾りなので向き無し）。"""
+    img = Image.new("RGBA", (16, 16), MIC_BG)
+    draw = ImageDraw.Draw(img)
+    draw.rectangle([0, 0, 15, 15], outline=MIC_BG_EDGE)
+
+    # 台座 -> 支柱 -> マイクの胴 -> 網の球、と下から順に細くしていく。
+    # 各段の幅を変えないと、ふちがつながって脚付きグラスのように見えてしまう。
+    draw.rectangle([4, 13, 11, 14], fill=MIC_STAND_DARK)
+    draw.line([(5, 13), (10, 13)], fill=MIC_STAND)
+    draw.rectangle([7, 9, 8, 12], fill=MIC_STAND)
+    draw.line([(8, 9), (8, 12)], fill=MIC_STAND_DARK)
+
+    # マイクの胴（支柱より太く、球より細い）
+    draw.rectangle([6, 6, 9, 9], fill=MIC_STAND_DARK, outline=MIC_BG_EDGE)
+
+    # 網の球
+    draw.ellipse([4, 1, 10, 7], fill=MIC_HEAD, outline=MIC_BG_EDGE)
+    for y in (3, 5):
+        draw.line([(5, y), (9, y)], fill=MIC_MESH)
+    draw.point((5, 2), fill=(230, 232, 240, 255))
+    return img
+
+
 # --- 曲名表示エンティティ（bgmjb:bgm_label）------------------------------------
 
 
@@ -491,24 +696,9 @@ def build_remote_icon() -> Image.Image:
     return img
 
 
-def build_pack_icon(accent) -> Image.Image:
-    """パックアイコン。ブロック正面のミニチュアを 128x128 で描く。"""
-    size = 128
-    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(img)
-    draw.rectangle([0, 0, size - 1, size - 1], fill=(30, 24, 20, 255))
-    draw.rectangle([10, 8, size - 11, size - 9], fill=WOOD_MID, outline=WOOD_EDGE, width=3)
-    draw.rectangle([10, 8, size - 11, 26], fill=TOP_DARK)
-    # ウーファー
-    draw.ellipse([32, 62, 96, 116], fill=GRILL, outline=(12, 12, 12, 255), width=2)
-    draw.ellipse([42, 71, 86, 107], fill=CONE)
-    draw.ellipse([56, 82, 72, 96], fill=DUST_CAP)
-    # ツイーター
-    draw.ellipse([46, 34, 82, 56], fill=GRILL, outline=(12, 12, 12, 255), width=2)
-    draw.ellipse([54, 39, 74, 51], fill=CONE_LIGHT)
-    # ツマミ
-    draw.ellipse([96, 36, 114, 54], fill=accent, outline=KNOB_DARK, width=2)
-    return img
+def load_pack_icon() -> Image.Image:
+    """パックアイコン(128x128)。Blender で描いた立体の絵(tools/art/pack_icon.png)をそのまま使う。"""
+    return Image.open(ROOT / "tools" / "art" / "pack_icon.png")
 
 
 def main() -> None:
@@ -535,6 +725,13 @@ def main() -> None:
         ("bgmjb_area", build_area_texture),
         ("bgmjb_jingle", build_jingle_texture),
         ("bgmjb_broadcaster", build_broadcaster_texture),
+        ("bgmjb_selector", build_selector_texture),
+        ("bgmjb_selector_front", build_selector_front_texture),
+        ("bgmjb_mute", build_mute_texture),
+        ("bgmjb_shelf", build_shelf_texture),
+        ("bgmjb_shelf_top", build_shelf_top_texture),
+        ("bgmjb_amp", build_amp_texture),
+        ("bgmjb_mic", build_mic_texture),
     )
     for name, build in extra_blocks:
         out = blocks / f"{name}.png"
@@ -558,9 +755,9 @@ def main() -> None:
     build_disc_icon().save(out_disc)
     print(f"wrote {out_disc.relative_to(ROOT)}")
 
-    for pack, accent in ((BP, KNOB), (RP, BRASS)):
+    for pack in (BP, RP):
         icon = pack / "pack_icon.png"
-        build_pack_icon(accent).save(icon)
+        load_pack_icon().save(icon)
         print(f"wrote {icon.relative_to(ROOT)}")
 
     # geo.json との整合を軽く自己チェックしておく（validate.cjs が本チェック）

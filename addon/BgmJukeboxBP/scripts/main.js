@@ -11,6 +11,8 @@ import {
   BLOCK_AREA_ID,
   BLOCK_BROADCAST_ID,
   BLOCK_JINGLE_ID,
+  BLOCK_SELECTOR_ID,
+  BLOCK_MUTE_ID,
   ITEM_REMOTE_ID,
   ITEM_DISC_ID,
   INTERACT_COOLDOWN_TICKS,
@@ -38,6 +40,16 @@ import {
   JINGLE_TRIGGER_NEAR,
   JINGLE_TRIGGER_REDSTONE,
   JINGLE_TRIGGER_BOTH,
+  DP_SELECTOR_LINK_PREFIX,
+  SELECTOR_BLOCK_KEY_PREFIXES,
+  DP_MUTE_LINK_PREFIX,
+  MUTE_BLOCK_KEY_PREFIXES,
+  SELECTOR_STOP,
+  SELECTOR_NEXT,
+  SELECTOR_TRIGGER_OFF,
+  SELECTOR_TRIGGER_NEAR,
+  SELECTOR_TRIGGER_REDSTONE,
+  SELECTOR_TRIGGER_BOTH,
   blockKey,
   parseBlockKey,
 } from "./constants.js";
@@ -68,16 +80,23 @@ import {
   getJingleRadius,
   getJingleTrigger,
   clearJingleSettings,
+  getSelectorSongId,
+  getSelectorAction,
+  getSelectorTrigger,
+  getSelectorRadius,
 } from "./settings.js";
 import { CATALOG, SOUND_EVENTS } from "./data/catalog_data.js";
 import { buildCatalog } from "./catalog.js";
 import {
+  findSongs,
   openMainMenu,
   openRemoteMenu,
   openSpeakerMenu,
   openAreaMenu,
   openBroadcastMenu,
   openJingleMenu,
+  openSelectorMenu,
+  openMuteMenu,
   jukeboxLabel,
 } from "./ui.js";
 import { setRemoteLink, getRemoteLink } from "./remote.js";
@@ -107,6 +126,7 @@ import {
   sweepOrphanedJingleMemory,
   listJukeboxMemory,
   listJingleMemory,
+  listBlockMemory,
   getJukeboxLastSong,
   getBlockLink,
   setBlockLink,
@@ -210,6 +230,24 @@ const LINKED_BLOCKS = [
     prefix: DP_BROADCAST_LINK_PREFIX,
     prefixes: BROADCAST_BLOCK_KEY_PREFIXES,
     openMenu: openBroadcastMenu,
+  },
+  {
+    typeId: BLOCK_MUTE_ID,
+    name: "消音標",
+    prefix: DP_MUTE_LINK_PREFIX,
+    prefixes: MUTE_BLOCK_KEY_PREFIXES,
+    openMenu: openMuteMenu,
+  },
+  {
+    // 選曲装置は繋ぎ先のほかに設定（曲・動作・発火・範囲）も持つが、
+    // **繋ぎ方・壊したときの後始末・掃除はこの 4 つとまったく同じ**なので
+    // 同じ表に載せる。設定のぶんは `SELECTOR_BLOCK_KEY_PREFIXES` に入っていて、
+    // 壊したときも掃除のときもそちらごと消える。
+    typeId: BLOCK_SELECTOR_ID,
+    name: "選曲装置",
+    prefix: DP_SELECTOR_LINK_PREFIX,
+    prefixes: SELECTOR_BLOCK_KEY_PREFIXES,
+    openMenu: openSelectorMenu,
   },
 ];
 
@@ -764,6 +802,9 @@ const sensorState = new Map();
 /** key -> 直前のジングル装置の状態 `{powered, occupied}`。同じ理由で変化だけを見る。 */
 const jingleState = new Map();
 
+/** key -> 直前の選曲装置の状態 `{powered, occupied}`。ジングル装置と同じ持ち方。 */
+const selectorState = new Map();
+
 /**
  * テスト用。巡回が覚えている「直前の状態」を捨てる。
  *
@@ -777,6 +818,7 @@ export function resetPollStateForTesting() {
   redstoneState.clear();
   sensorState.clear();
   jingleState.clear();
+  selectorState.clear();
 }
 
 /**
@@ -956,6 +998,154 @@ export function pollJingles() {
   }
 }
 
+// --- 選曲装置の巡回 -------------------------------------------------------------
+//
+// 見張り方はジングル装置とまったく同じ（立ち上がりだけ・初回は覚えるだけ）。
+// 違うのは鳴らす先で、こちらは**繋ぎ先の台に指示を出す**。
+
+/**
+ * 選曲装置が発火したときに出す指示。
+ *
+ * **動作は既存の関数をそのまま呼ぶ**（`requestJukeboxPlay` / `stopJukebox` /
+ * `skipJukebox`）。ここに書き分けると、連打よけ・後着優先・ロックの扱いが
+ * メニューやリモコンと食い違い、「レバーで鳴らしたときだけ挙動が違う」になる。
+ *
+ * 繋ぎ先が無い・壊れている・曲が今のパックに無いときは**何もしない**。
+ * ただし黙って落とさずコンテンツログへ出す（禁止事項 7-2）。置いた本人には
+ * 見えない場所で止まるので、ログが唯一の手掛かりになる。
+ */
+function runSelector(dimensionId, location) {
+  const where = `選曲装置 (${formatLocation(location)})`;
+
+  const link = parseBlockKey(getBlockLink(DP_SELECTOR_LINK_PREFIX, dimensionId, location));
+  if (!link) {
+    console.warn(`[bgmjb] ${where} はまだ台に繋がっていません。`);
+    return;
+  }
+
+  let targetDimension;
+  try {
+    targetDimension = world.getDimension(link.dimensionId);
+  } catch (err) {
+    console.warn(`[bgmjb] ${where} の繋ぎ先のディメンションが引けません: ${err}`);
+    return;
+  }
+  if (!targetDimension) return;
+
+  let target;
+  try {
+    target = targetDimension.getBlock(link.location);
+  } catch (err) {
+    // チャンクが読み込まれていないだけ。壊れたとは限らないので記録は触らない。
+    console.warn(`[bgmjb] ${where} の繋ぎ先がまだ読み込まれていません。`);
+    return;
+  }
+  if (!target || target.typeId !== BLOCK_ID) {
+    console.warn(`[bgmjb] ${where} の繋ぎ先に台がありません。繋ぎ直してください。`);
+    return;
+  }
+
+  // ロックされた台には指示しない。メニューもディスクもコマンドも断っている以上、
+  // ここだけ通すと「レバー越しなら他人の台を動かせる」抜け道になる。
+  const owner = getJukeboxOwner(link.dimensionId, link.location);
+  if (owner) {
+    console.warn(`[bgmjb] ${where} の繋ぎ先は ${owner.name} がロックしています。`);
+    return;
+  }
+
+  const action = getSelectorAction(dimensionId, location);
+  if (action === SELECTOR_STOP) {
+    stopJukebox(targetDimension, link.location);
+    return;
+  }
+  if (action === SELECTOR_NEXT) {
+    skipJukebox(targetDimension, link.location);
+    return;
+  }
+
+  const songId = getSelectorSongId(dimensionId, location);
+  if (!songId) {
+    console.warn(`[bgmjb] ${where} に曲が選ばれていません。`);
+    return;
+  }
+  const song = catalog.songsById.get(songId);
+  if (!song) {
+    console.warn(`[bgmjb] ${where} の曲は今のパックにありません: ${songId}`);
+    return;
+  }
+  requestJukeboxPlay(target, song);
+}
+
+/**
+ * 発火条件を満たした選曲装置を一巡見る。
+ *
+ * **初回の観測は「覚えるだけ」。** ここを消すと、ワールドを読み込み直した瞬間に
+ * 既にレバーが入っている装置・既に人が立っている装置が一斉に指示を出し、
+ * 誰も触っていないのに部屋中の台が鳴り出す（`pollJingles` とまったく同じ罠）。
+ *
+ * 「人が入ったら」は**入った瞬間だけ**。立ち続けても繰り返さない。
+ */
+export function pollSelectors() {
+  for (const entry of listBlockMemory(SELECTOR_BLOCK_KEY_PREFIXES)) {
+    const { dimensionId, location } = entry;
+    const key = blockKey(dimensionId, location);
+
+    const trigger = getSelectorTrigger(dimensionId, location);
+    if (trigger === SELECTOR_TRIGGER_OFF) {
+      selectorState.delete(key);
+      continue;
+    }
+
+    let dimension;
+    try {
+      dimension = world.getDimension(dimensionId);
+    } catch (err) {
+      continue;
+    }
+    if (!dimension) continue;
+
+    let block;
+    try {
+      block = dimension.getBlock(location);
+    } catch (err) {
+      continue; // チャンク未読み込み。判定できないので状態も触らない
+    }
+    if (!block || block.typeId !== BLOCK_SELECTOR_ID) continue;
+
+    const before = selectorState.get(key) || {};
+    const state = {};
+    let fire = false;
+
+    if (trigger === SELECTOR_TRIGGER_REDSTONE || trigger === SELECTOR_TRIGGER_BOTH) {
+      // 選曲装置にも redstone_consumer は付けていないので、隣接する 6 面から読む
+      // （`redstonePowerAt` の説明を参照）。
+      const powered = redstonePowerAt(dimension, location) > 0;
+      state.powered = powered;
+      if (before.powered === false && powered) fire = true;
+    }
+
+    if (trigger === SELECTOR_TRIGGER_NEAR || trigger === SELECTOR_TRIGGER_BOTH) {
+      const occupied = occupiedInRange(dimension, location, {
+        kind: "sphere",
+        radius: getSelectorRadius(dimensionId, location),
+      });
+      if (occupied === undefined) {
+        // 取れなかっただけ。前回の記録をそのまま持ち越す（「誰も居ない」にすると、
+        // 次に取れたときに「入ってきた」と読んで勝手に指示が飛ぶ）。
+        state.occupied = before.occupied;
+      } else {
+        state.occupied = occupied;
+        if (before.occupied === false && occupied) fire = true;
+      }
+    }
+
+    selectorState.set(key, state);
+    if (!fire) continue; // 初回の観測（before が空）もここで止まる
+
+    runSelector(dimensionId, location);
+  }
+}
+
 system.runInterval(() => {
   // どれかが落ちても、残りは見に行けるように別々に握る。
   try {
@@ -972,6 +1162,11 @@ system.runInterval(() => {
     pollJingles();
   } catch (err) {
     console.warn(`[bgmjb] ジングル装置の確認でエラー: ${err}`);
+  }
+  try {
+    pollSelectors();
+  } catch (err) {
+    console.warn(`[bgmjb] 選曲装置の確認でエラー: ${err}`);
   }
 }, REDSTONE_POLL_TICKS);
 
@@ -1169,6 +1364,167 @@ function requireTarget(entity) {
   return target;
 }
 
+
+// --- コマンドで鳴らす・止める ------------------------------------------------
+//
+// `*at` はコマンドブロックからも呼べる（`ev.sourceEntity` が無い）。
+// 座標がすべてなので返事を出す相手がおらず、代わりにコンテンツログへ出す。
+
+/** 候補を出す数。全部並べるとチャットが流れて、肝心の 1 行が見えなくなる。 */
+const COMMAND_CANDIDATE_LIMIT = 8;
+
+/** 返事。相手がいなければコンテンツログへ（§ の色指定はログでは邪魔なので落とす）。 */
+function replyToCommand(ev, message) {
+  if (ev.sourceEntity) {
+    try {
+      ev.sourceEntity.sendMessage(message);
+      return;
+    } catch (err) {
+      // 伝えられないだけ。ログへ回す。
+    }
+  }
+  console.warn(`[bgmjb] ${message.replace(/§./g, "")}`);
+}
+
+/** 座標を人に見せる形に。 */
+function formatLocation(location) {
+  return `${location.x}, ${location.y}, ${location.z}`;
+}
+
+/**
+ * 曲の指定を 1 曲に決める。id が完全一致すればそれを優先する。
+ *
+ * 🔴 **名前で 2 曲以上当たったら鳴らさず候補を出す。** 黙って 1 曲目を選ぶと、
+ * 狙っていない曲が鳴り、しかも本人には理由が分からない。
+ */
+function resolveSongArgument(ev, argument) {
+  const wanted = String(argument || "").trim();
+  if (!wanted) {
+    replyToCommand(ev, `§c使い方: /scriptevent ${ev.id} <曲 id か 名前の一部>`);
+    return undefined;
+  }
+  const exact = catalog.songsById.get(wanted);
+  if (exact) return exact;
+
+  const matches = findSongs(catalog, wanted);
+  if (matches.length === 0) {
+    replyToCommand(ev, `§c「${wanted}」に当たる曲がありません。`);
+    return undefined;
+  }
+  if (matches.length > 1) {
+    const lines = matches
+      .slice(0, COMMAND_CANDIDATE_LIMIT)
+      .map((match) => `§7  ${match.song.id} = ${match.song.displayName}`)
+      .join("\n");
+    replyToCommand(
+      ev,
+      `§e「${wanted}」に ${matches.length} 曲当たりました。曲 id で指定してください。\n${lines}`
+    );
+    return undefined;
+  }
+  return matches[0].song;
+}
+
+/**
+ * `*at` の `<x> <y> <z>` を読む。残りの語は曲の指定として返す。
+ * 相対座標（`~`）は扱わない — 基準になる実行位置が scriptevent からは取れない。
+ */
+function readCommandCoordinates(ev, withSong) {
+  const parts = String(ev.message || "")
+    .trim()
+    .split(/[ ]+/)
+    .filter((part) => part.length > 0);
+  const numbers = parts.slice(0, 3).map(Number);
+  if (parts.length < 3 || numbers.some((value) => !Number.isFinite(value))) {
+    replyToCommand(
+      ev,
+      `§c使い方: /scriptevent ${ev.id} <x> <y> <z>${withSong ? " <曲 id か 名前の一部>" : ""}` +
+        "§7（相対座標 ~ は使えません）"
+    );
+    return undefined;
+  }
+  return {
+    location: {
+      x: Math.floor(numbers[0]),
+      y: Math.floor(numbers[1]),
+      z: Math.floor(numbers[2]),
+    },
+    rest: parts.slice(3).join(" "),
+  };
+}
+
+/**
+ * `*at` が対象にするディメンション。
+ *
+ * コマンドブロックから呼ぶと `sourceEntity` が無いので、コマンドブロック自身
+ * （`sourceBlock`）の居るディメンションを使う。どちらも取れなければ主世界。
+ */
+function commandDimension(ev) {
+  const from =
+    (ev.sourceEntity && ev.sourceEntity.dimension) || (ev.sourceBlock && ev.sourceBlock.dimension);
+  if (from) return from;
+  try {
+    return world.getDimension("minecraft:overworld");
+  } catch (err) {
+    return undefined;
+  }
+}
+
+/** その座標のジュークボックス。無ければ理由を伝えて undefined。 */
+function jukeboxBlockForCommand(ev, dimension, location) {
+  let block;
+  try {
+    block = dimension.getBlock(location);
+  } catch (err) {
+    replyToCommand(ev, `§cその座標は読み込まれていません: ${formatLocation(location)}`);
+    return undefined;
+  }
+  if (!block || block.typeId !== BLOCK_ID) {
+    replyToCommand(ev, `§cその座標にジュークボックスがありません: ${formatLocation(location)}`);
+    return undefined;
+  }
+  return block;
+}
+
+/**
+ * ロックの判定。**画面と同じ `canOperateJukebox` を通す。**
+ *
+ * コマンドブロック（`sourceEntity` が無い）は通す — `canOperateJukebox` は
+ * 相手が分からないときに許す作りで、ここで独自に断ると、ロックを掛けた本人が
+ * 自分で組んだ装置まで動かなくなる。
+ */
+function refusedByCommandLock(ev, dimensionId, location) {
+  if (canOperateJukebox(dimensionId, location, ev.sourceEntity)) return false;
+  const owner = getJukeboxOwner(dimensionId, location);
+  replyToCommand(
+    ev,
+    `§cこの台は §f${owner ? owner.name : "他の人"}§c がロックしています。` +
+      "§7持ち主だけが操作できます。"
+  );
+  return true;
+}
+
+/**
+ * 実際に鳴らす。**`requestJukeboxPlay` を通す** —
+ * 連打よけ・後着優先・ロックの扱いをコマンド用に書き分けない。
+ *
+ * 投票が有効な台でも投票にはしない（「前回の曲をもう一度」と同じ扱い）。
+ * コマンドで曲を決め打ちしているのに、投票で別の曲になるほうが筋が通らない。
+ */
+function playByCommand(ev, block, song, via) {
+  const result = requestJukeboxPlay(block, song, ev.sourceEntity);
+  if (result.played) {
+    replyToCommand(ev, `§a再生: §f${song.displayName}§r §7(${via})`);
+    return;
+  }
+  if (result.reason === "cooldown") return; // FR-11: 同じ人の連打は黙って無視する
+  if (result.reason === "muted") {
+    replyToCommand(ev, "§eこの台の音量が 0% なので鳴らしません。");
+    return;
+  }
+  replyToCommand(ev, `§c再生できませんでした。§7(${result.reason})`);
+}
+
 /** on / off の引数を読む。どちらでもなければ使い方を伝えて undefined。 */
 function readOnOff(ev) {
   const wanted = String(ev.message || "").trim().toLowerCase();
@@ -1270,6 +1626,68 @@ system.afterEvents.scriptEventReceive.subscribe((ev) => {
   if (ev.id === "bgmjb:remote") {
     if (!ev.sourceEntity) return;
     scheduleRemoteMenu(ev.sourceEntity);
+    return;
+  }
+
+  // 例: /scriptevent bgmjb:play song_a        見ている台 / リモコンの登録先
+  //     /scriptevent bgmjb:stop
+  // 曲は id が完全一致すればそれ、当たらなければ名前の一部で探す。
+  if (ev.id === "bgmjb:play" || ev.id === "bgmjb:stop") {
+    // 「見ている台」も「リモコンの登録先」も人が要る。コマンドブロックからは *at を使う。
+    if (!ev.sourceEntity) {
+      console.warn(`[bgmjb] ${ev.id} は人が実行したときだけ使えます（座標指定は ${ev.id}at）。`);
+      return;
+    }
+    const target = requireTarget(ev.sourceEntity);
+    if (!target) return; // ロックの断りも requireTarget が出す
+
+    let dimension;
+    try {
+      dimension = world.getDimension(target.dimensionId);
+    } catch (err) {
+      return;
+    }
+
+    if (ev.id === "bgmjb:stop") {
+      stopJukebox(dimension, target.location);
+      ev.sourceEntity.sendMessage(`§7再生を停止しました。§7(${target.via})`);
+      return;
+    }
+
+    const song = resolveSongArgument(ev, ev.message);
+    if (!song) return;
+    const block = jukeboxBlockForCommand(ev, dimension, target.location);
+    if (!block) return;
+    playByCommand(ev, block, song, target.via);
+    return;
+  }
+
+  // 例: /scriptevent bgmjb:playat 10 64 -3 song_a
+  //     /scriptevent bgmjb:stopat 10 64 -3
+  // コマンドブロックからも呼べる（返事はコンテンツログへ）。
+  if (ev.id === "bgmjb:playat" || ev.id === "bgmjb:stopat") {
+    const isPlay = ev.id === "bgmjb:playat";
+    const dimension = commandDimension(ev);
+    if (!dimension) return;
+    const read = readCommandCoordinates(ev, isPlay);
+    if (!read) return;
+    if (refusedByCommandLock(ev, dimension.id, read.location)) return;
+
+    if (!isPlay) {
+      // 壊された後の鳴り残しも止めたいので、鳴っている台ならブロックの有無は見ない。
+      // 鳴っておらず台も無いなら、黙って終わらずに理由を伝える。
+      const playing = getActiveSongId(dimension.id, read.location) !== undefined;
+      if (!playing && !jukeboxBlockForCommand(ev, dimension, read.location)) return;
+      stopJukebox(dimension, read.location);
+      replyToCommand(ev, `§7${formatLocation(read.location)} の再生を停止しました。`);
+      return;
+    }
+
+    const song = resolveSongArgument(ev, read.rest);
+    if (!song) return;
+    const block = jukeboxBlockForCommand(ev, dimension, read.location);
+    if (!block) return;
+    playByCommand(ev, block, song, formatLocation(read.location));
     return;
   }
 

@@ -78,8 +78,13 @@ export function listJukeboxMemory() {
   return listBlockMemory(JUKEBOX_BLOCK_KEY_PREFIXES);
 }
 
-/** 接頭辞の一覧に当てはまるキーから座標を拾う。ジュークボックスとスピーカーで共用。 */
-function listBlockMemory(prefixes) {
+/**
+ * 接頭辞の一覧に当てはまるキーから座標を拾う。ジュークボックスとスピーカーで共用。
+ *
+ * **種類ごとの一覧をそのまま渡す**（混ぜない）。巡回する側（選曲装置）も
+ * ここから座標を拾うので export している。
+ */
+export function listBlockMemory(prefixes) {
   const entries = new Map();
   for (const id of world.getDynamicPropertyIds()) {
     const prefix = prefixes.find((candidate) => id.startsWith(candidate));

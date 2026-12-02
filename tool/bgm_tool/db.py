@@ -233,7 +233,13 @@ CREATE TABLE IF NOT EXISTS songs (
     fx_settings      TEXT    NOT NULL DEFAULT '',
     -- 曲を絞り込むためのタグ。カンマ区切りで持つ（正規化した別表にはしない。
     -- 50曲規模で結合を増やすより、1列に入れて Python 側で絞るほうが読みやすい）。
-    tags             TEXT    NOT NULL DEFAULT ''
+    tags             TEXT    NOT NULL DEFAULT '',
+    -- イントロの終わり（秒）。イントロ = [edit_start, intro_end)、
+    -- 本体 = [intro_end, edit_end)。**NULL はイントロ無し**（edit_end と同じ理由で
+    -- NULL 可。0 で表すと「0 秒で終わるイントロ」と区別が付かない）。
+    intro_end        REAL,
+    -- 歌詞。打ち込んだ LRC の文字列をそのまま持つ（カタログへ出すときだけ秒と行に直す）。
+    lyrics           TEXT    NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS idx_categories_addon ON categories(addon_id, sort_order);
@@ -293,6 +299,8 @@ def _song_from_row(row: sqlite3.Row) -> Song:
         effects=Effects.from_json(_column(row, "fx_settings")),
         cuts=parse_cuts(row["cuts"]),
         tags=tags_module.parse(_column(row, "tags")),
+        intro_end=_column(row, "intro_end", None),
+        lyrics=_column(row, "lyrics", ""),
     )
 
 
@@ -440,6 +448,10 @@ class Database:
             ("cuts", "TEXT NOT NULL DEFAULT ''"),
             ("fx_settings", "TEXT NOT NULL DEFAULT ''"),
             ("tags", "TEXT NOT NULL DEFAULT ''"),
+            # イントロ→ループと歌詞。`intro_end` は NULL 可のまま
+            # （`edit_end` と同じで、NULL =「イントロ無し」）。
+            ("intro_end", "REAL"),
+            ("lyrics", "TEXT NOT NULL DEFAULT ''"),
         ):
             if column not in existing_songs:
                 self.conn.execute(f"ALTER TABLE songs ADD COLUMN {column} {ddl}")
@@ -1115,6 +1127,43 @@ class Database:
         )
         self.touch(self._addon_id_of_category(song.category_id))
 
+    def set_song_intro(self, song_id: int, intro_end: Optional[float]) -> None:
+        """イントロの終わり（秒）を保存する。`None` でイントロ無しに戻す。
+
+        **ここでは弾く。** 読み出し側（`Song.has_intro`）は範囲外を
+        「イントロ無し」に倒すが、それは元ファイルを差し替えたあとの救済で、
+        画面から入れた値が黙って効かないのは「サイレントに無視」そのもの。
+        `set_song_edit` と同じで、理由を返して直させる。
+        """
+        song = self.get_song(song_id)
+        if intro_end is not None:
+            intro_end = float(intro_end)
+            start = float(song.edit_start or 0.0)
+            end = float(
+                song.edit_end if song.edit_end is not None else song.duration_seconds
+            )
+            if intro_end <= start:
+                raise ValueError("イントロの終わりは、使う区間の開始位置より後ろにしてください。")
+            if intro_end >= end:
+                raise ValueError("イントロの終わりは、使う区間の終了位置より手前にしてください。")
+        self.conn.execute(
+            "UPDATE songs SET intro_end = ? WHERE id = ?", (intro_end, song_id)
+        )
+        self.touch(self._addon_id_of_category(song.category_id))
+
+    def set_song_lyrics(self, song_id: int, lyrics_text: str) -> None:
+        """歌詞（LRC の文字列）を保存する。**中身は弾かない。**
+
+        時刻の無い行や実機で □ になる文字は `lyrics.warnings_for` が画面に
+        出す。保存を断ると打ちかけの歌詞を置いて帰れなくなる（歌詞は数十行を
+        何度も行き来しながら作るもの）。
+        """
+        song = self.get_song(song_id)
+        self.conn.execute(
+            "UPDATE songs SET lyrics = ? WHERE id = ?", (str(lyrics_text or ""), song_id)
+        )
+        self.touch(self._addon_id_of_category(song.category_id))
+
     def set_song_tags(self, song_id: int, tags) -> tuple:
         """曲のタグを保存する。丸めは `tags.parse` に任せる（弾かずに整える）。
 
@@ -1181,8 +1230,8 @@ class Database:
                                sound_event_id, duration_seconds, loop, volume, sort_order,
                                edit_start, edit_end, fade_in, fade_out,
                                source_mtime, source_size, eq_settings, cuts, fx_settings,
-                               tags)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                               tags, intro_end, lyrics)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 source.category_id,
@@ -1204,6 +1253,11 @@ class Database:
                 dump_cuts(source.cuts),
                 source.effects.to_json() if source.effects is not None else "",
                 tags_module.dump(source.tags),
+                # **イントロと歌詞は引き継ぐ。** 複製は同じ素材の違う切り方なので、
+                # 秒で指した位置がそのまま通じる（`copy_song_settings` で別の曲へ
+                # 配らないのとは事情が違う）。
+                source.intro_end,
+                source.lyrics or "",
             ),
         )
         self.touch(addon_id)
@@ -1235,6 +1289,10 @@ class Database:
         **配るのは EQ・エフェクト・フェード・音量だけ。区間とカットは配らない。**
         区間やカットは「その曲のどこか」を指しているので、別の曲に貼ると
         まったく違う場所が切られる。同じ素材から作った曲でも位置は揃わない。
+
+        **イントロの終わりと歌詞も同じ理由で配らない。** イントロの切れ目は
+        その曲の構成が決める位置で、別の曲では曲の途中を指してしまう。歌詞はそもそも
+        曲ごとに違う言葉なので、配ると全曲が同じ歌詞になる。
 
         50 曲を同じ素材から作っている場合、1 曲で音を詰めて残りに配れると
         作業量が桁で変わる。差分再生成があるので、貼った曲だけ作り直される。

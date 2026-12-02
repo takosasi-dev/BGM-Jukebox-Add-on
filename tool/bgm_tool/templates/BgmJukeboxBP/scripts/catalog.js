@@ -4,6 +4,8 @@
 // UI が使う形（カテゴリ配列 + id 逆引き）に整える。異常は必ず警告として返し、
 // 呼び出し側がコンソールへ出す。サイレントに無視してはいけない（禁止事項 7-2）。
 
+import { MAX_LYRIC_LINES, MAX_LYRIC_LENGTH } from "./constants.js";
+
 const MAX_SONGS_PER_CATEGORY = 50; // 6-5
 const MAX_CATEGORIES = 20; // 6-5
 
@@ -168,7 +170,134 @@ function validateSong(rawSong, categoryId, knownEvents, songsById, warnings) {
     loop: rawSong.loop === true,
     volume,
     categoryId,
+    // イントロ（無い曲では項目ごと入らない）と歌詞（無い曲では空配列）。
+    ...resolveIntro(rawSong, id, where, knownEvents, warnings),
+    lyrics: normalizeLyrics(rawSong.lyrics, id, where, warnings),
   };
+}
+
+/**
+ * イントロ（イントロ→ループ）の項目を取り出す。
+ *
+ * **イントロが有効なのは、定義済みの `intro_sound_event` と 0 より大きい
+ * `intro_duration_seconds` が両方そろっているときだけ。** 片方だけのときは
+ * イントロ無しに倒して警告する。**曲そのものは除外しない** —
+ * イントロが鳴らないだけで曲は聞けるべきなので、ここで落とすと損が大きい。
+ *
+ * @returns {object} イントロを持つ曲では intro* 一式、持たない曲では空オブジェクト
+ */
+function resolveIntro(rawSong, id, where, knownEvents, warnings) {
+  const rawEvent = rawSong.intro_sound_event;
+  const rawDuration = rawSong.intro_duration_seconds;
+  const absent = (value) => value === undefined || value === null;
+  // どちらも無い曲（イントロを使わない曲・この項目より前に作られたパック）。
+  // ここで黙って返すので、既存のパックに新しい警告は出ない。
+  if (absent(rawEvent) && absent(rawDuration)) return {};
+
+  if (!isNonEmptyString(rawEvent)) {
+    warnings.push(
+      `${where}: 曲 ${id} の intro_sound_event が空です。イントロ無しとして扱います（曲は再生できます）。`
+    );
+    return {};
+  }
+  if (!knownEvents.has(rawEvent)) {
+    warnings.push(
+      `${where}: 曲 ${id} が未定義のサウンドイベント "${rawEvent}" をイントロに指しています。` +
+        "イントロ無しとして扱います（曲は再生できます）。"
+    );
+    return {};
+  }
+  if (
+    typeof rawDuration !== "number" ||
+    !Number.isFinite(rawDuration) ||
+    rawDuration <= 0
+  ) {
+    warnings.push(
+      `${where}: 曲 ${id} の intro_duration_seconds が不正です（${rawDuration}）。` +
+        "0より大きい数値が必要です。イントロ無しとして扱います（曲は再生できます）。"
+    );
+    return {};
+  }
+
+  // 個人BGM（非位置）のイントロ。定義されていなければ位置ありのイントロで代用する。
+  let introSoloSoundEvent = rawEvent;
+  if (isNonEmptyString(rawSong.intro_solo_sound_event)) {
+    if (knownEvents.has(rawSong.intro_solo_sound_event)) {
+      introSoloSoundEvent = rawSong.intro_solo_sound_event;
+    } else {
+      warnings.push(
+        `${where}: 曲 ${id} の intro_solo_sound_event "${rawSong.intro_solo_sound_event}" が未定義です。` +
+          "個人BGMのイントロは位置ありのイベントで代用します（距離で音量が変わります）。"
+      );
+    }
+  }
+
+  return {
+    introSoundEvent: rawEvent,
+    introSoloSoundEvent,
+    introVolumeEvents: buildVolumeEvents(rawEvent, knownEvents),
+    introSoloVolumeEvents: buildVolumeEvents(introSoloSoundEvent, knownEvents),
+    introDurationSeconds: rawDuration,
+  };
+}
+
+/**
+ * 歌詞を `[{ at: 秒, text: 行 }]` の昇順配列に正規化する。
+ *
+ * カタログ側の形は `[[秒, "行"], ...]`。**異常があっても曲は除外しない** —
+ * 歌詞が出ないだけで曲は聞けるべきなので、悪い行だけ落として警告する
+ * （禁止事項 7-2 のとおり、黙って無視はしない）。
+ */
+function normalizeLyrics(raw, id, where, warnings) {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) {
+    warnings.push(`${where}: 曲 ${id} の lyrics が配列ではありません。歌詞なしとして扱います。`);
+    return [];
+  }
+
+  const lines = [];
+  let dropped = 0;
+  let truncated = 0;
+  for (const entry of raw) {
+    const at = Array.isArray(entry) ? entry[0] : undefined;
+    const text = Array.isArray(entry) ? entry[1] : undefined;
+    if (
+      typeof at !== "number" ||
+      !Number.isFinite(at) ||
+      at < 0 ||
+      typeof text !== "string"
+    ) {
+      dropped++;
+      continue;
+    }
+    if (text.length > MAX_LYRIC_LENGTH) truncated++;
+    lines.push({ at, text: text.slice(0, MAX_LYRIC_LENGTH) });
+  }
+
+  if (dropped > 0) {
+    warnings.push(
+      `${where}: 曲 ${id} の歌詞に読めない行が ${dropped} 行あります` +
+        "（秒が0以上の数値・行が文字列である必要があります）。その行だけ除外します。"
+    );
+  }
+  if (truncated > 0) {
+    warnings.push(
+      `${where}: 曲 ${id} の歌詞に ${MAX_LYRIC_LENGTH} 文字を超える行が ${truncated} 行あります。` +
+        `${MAX_LYRIC_LENGTH} 文字までを表示します。`
+    );
+  }
+
+  // 時刻の昇順。Array#sort は安定なので、同じ時刻の行は書いた順のまま。
+  lines.sort((a, b) => a.at - b.at);
+
+  if (lines.length > MAX_LYRIC_LINES) {
+    warnings.push(
+      `${where}: 曲 ${id} の歌詞の行数が上限 ${MAX_LYRIC_LINES} を超えています` +
+        `（${lines.length}行）。${MAX_LYRIC_LINES}行目までを読み込みます。`
+    );
+    lines.length = MAX_LYRIC_LINES;
+  }
+  return lines;
 }
 
 /** 段階が 1 つも用意されていないパック向けの既定の刻み。 */

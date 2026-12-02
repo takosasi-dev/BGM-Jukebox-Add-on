@@ -39,7 +39,11 @@ import {
   ENTITY_LABEL_ID,
   DP_AREA_LINK_PREFIX,
   DP_BROADCAST_LINK_PREFIX,
+  PHASE_INTRO,
+  PHASE_MAIN,
+  LYRIC_HOLD_SECONDS,
   blockKey,
+  parseBlockKey,
 } from "./constants.js";
 import {
   setJukeboxLastSong,
@@ -74,6 +78,7 @@ import {
   getSongGapSeconds,
   getLabelEnabled,
   getProgressEnabled,
+  getLyricsEnabled,
   getJingleRadius,
   getJukeboxName,
 } from "./settings.js";
@@ -386,6 +391,80 @@ export function buildSoloPlaySoundCommand(soundEvent, volume) {
 /** 代替経路で鳴らした音を本人だけ止める。 */
 export function buildSoloStopSoundCommand(soundEvent) {
   return `stopsound @s ${soundEvent}`;
+}
+
+// --- イントロ→ループ -----------------------------------------------------------
+//
+// イントロを持つ曲は「イントロ → 本体」の 2 段で鳴る。ループの掛け直しは
+// **本体だけ**を掛け直す（毎周イントロが鳴ると曲が伸びる）。
+//
+// 🔴 **イントロを鳴らすかは「どこから来たか」で決める。曲の id は見ない。**
+// 「前の曲と同じ id なら飛ばす」にすると、同じ曲を選び直したときにイントロが
+// 鳴らなくなる（逆に、ループの掛け直しでイントロが鳴ると曲が伸びる）。
+// 判断は呼び出し側にあり、`startJukebox` は `options.skipIntro` で受け取るだけ。
+
+/**
+ * イントロが使える曲か。
+ *
+ * カタログ側（`catalog.js`）がイベント名と長さの片欠けを落としているので、
+ * ここは念のための確認。**片方しか無い状態を通すと、鳴らない音を待って
+ * 曲が始まらない**ので、疑わしければイントロ無しに倒す。
+ */
+function hasIntro(song) {
+  return (
+    typeof song.introSoundEvent === "string" &&
+    song.introSoundEvent.length > 0 &&
+    typeof song.introDurationSeconds === "number" &&
+    song.introDurationSeconds > 0
+  );
+}
+
+/**
+ * その段で鳴らすサウンドイベントの一式。**本体の段では曲そのものを返す**ので、
+ * 呼び出し側は段を気にせず同じ形（`soundEvent` / `volumeEvents` / `solo*`）を読める。
+ * こうしておくと音量段階・エリア／位置ありの判定が 1 か所のままで済む。
+ */
+function phaseSound(song, phase) {
+  if (phase !== PHASE_INTRO) return song;
+  return {
+    soundEvent: song.introSoundEvent,
+    volumeEvents: song.introVolumeEvents,
+    soloSoundEvent: song.introSoloSoundEvent || song.introSoundEvent,
+    soloVolumeEvents: song.introSoloVolumeEvents,
+  };
+}
+
+/** いま鳴っている段の長さ（秒）。イントロ中はイントロの実尺を見る。 */
+function phaseDurationSeconds(entry, song) {
+  if (entry && entry.phase === PHASE_INTRO && song.introDurationSeconds > 0) {
+    return song.introDurationSeconds;
+  }
+  return song.durationSeconds;
+}
+
+// --- 歌詞（字幕） ----------------------------------------------------------------
+
+/**
+ * その経過秒に出す歌詞の行。**純関数**（ハーネスから直接叩く）。
+ *
+ * 出すのは `at <= 経過 < at + LYRIC_HOLD_SECONDS` かつ次の行の時刻を超えていない行。
+ * 後ろから探しているので「次の行の時刻を超えていない」は自然に満たされる
+ * （最後に見つかる行が、その時点で一番新しい行）。
+ *
+ * @param {Array<{at:number,text:string}>} lyrics 昇順（catalog.js が並べ替えている）
+ * @returns {string|undefined} 出す行。出す行が無ければ undefined
+ */
+export function currentLyric(lyrics, elapsedSeconds) {
+  if (!Array.isArray(lyrics) || lyrics.length === 0) return undefined;
+  if (typeof elapsedSeconds !== "number" || !Number.isFinite(elapsedSeconds)) return undefined;
+  for (let index = lyrics.length - 1; index >= 0; index--) {
+    const line = lyrics[index];
+    if (!line || typeof line.at !== "number" || elapsedSeconds < line.at) continue;
+    // 次の行が遠いときに前の行が延々と残らないように、一定時間で消す。
+    if (elapsedSeconds >= line.at + LYRIC_HOLD_SECONDS) return undefined;
+    return line.text;
+  }
+  return undefined;
 }
 
 // --- 再生状態 ---------------------------------------------------------------
@@ -717,15 +796,17 @@ function collectTargets(dimension, sources, range) {
  *
  * `area` は距離減衰なしの鳴らし方（エリアBGM）。個人BGM型と同じコマンドの形で、
  * 範囲内のどこにいても同じ音量で聞こえる。
+ *
+ * `sound` は**その段のイベント一式**（`phaseSound` の結果）。本体の段では曲そのもの。
  */
-function emitTo(player, song, blockVolume, source, radius, area, listeners) {
+function emitTo(player, sound, blockVolume, source, radius, area, listeners) {
   const volume = effectiveVolume(blockVolume, getPlayerJukeboxVolume(player));
   // その人だけ 0% にしている場合は鳴らさない（控えも残さない＝止めるものが無い）。
   if (volume <= 0) return;
 
   const resolved = area
-    ? resolveVolumeEvent(song.soloVolumeEvents, song.soloSoundEvent || song.soundEvent, volume)
-    : resolveVolumeEvent(song.volumeEvents, song.soundEvent, volume);
+    ? resolveVolumeEvent(sound.soloVolumeEvents, sound.soloSoundEvent || sound.soundEvent, volume)
+    : resolveVolumeEvent(sound.volumeEvents, sound.soundEvent, volume);
 
   tryRun(
     player,
@@ -777,23 +858,41 @@ export function buildProgressText(songName, elapsedSeconds, durationSeconds, wid
 }
 
 /**
- * 聞いている人のうち、バー表示を入れている人にだけ出す。
- * **既定は出さない。** アクションバーは他のアドオンも使う場所なので、
+ * 聞いている人のうち、バー表示か歌詞を入れている人にだけ出す。
+ * **既定はどちらも出さない。** アクションバーは他のアドオンも使う場所なので、
  * 頼まれてもいないのに毎秒書き換えるのは行儀が悪い。
+ *
+ * **歌詞とバーは同じ 1 行を取り合う。** 両方入れている人には歌詞を優先し、
+ * 歌詞の行が無い時間はバーへ戻る（歌詞の無い曲では今までどおりバーだけ）。
+ * **イントロ中は歌詞を出さない**（歌詞の時刻は本体の頭からの秒数なので、
+ * イントロの経過に当てると別の行が出る）。
  */
 function updateProgress(entry, song) {
   if (!entry.listeners || entry.listeners.size === 0) return;
-  let text;
+  const intro = entry.phase === PHASE_INTRO;
+  // イントロ中のバーは「まだ 0 秒」で出す（イントロの経過を本体の長さに当てると嘘になる）。
+  const elapsed = intro ? 0 : Math.min(elapsedSeconds(entry), song.durationSeconds);
+  let barText;
+  let lyricText;
+  let lyricDone = false;
   for (const player of entry.listeners.keys()) {
     try {
-      if (!getProgressEnabled(player)) continue;
-      // 1 人でも出す人が居たときだけ組み立てる。
+      let text;
+      if (!intro && getLyricsEnabled(player)) {
+        // 出す行は全員同じなので 1 度だけ引く（毎秒・人数ぶん回る場所）。
+        if (!lyricDone) {
+          lyricText = currentLyric(song.lyrics, elapsed);
+          lyricDone = true;
+        }
+        text = lyricText;
+      }
       if (text === undefined) {
-        text = buildProgressText(
-          song.displayName,
-          song.durationSeconds - remainingSeconds(entry, song),
-          song.durationSeconds
-        );
+        if (!getProgressEnabled(player)) continue;
+        // 1 人でも出す人が居たときだけ組み立てる。
+        if (barText === undefined) {
+          barText = buildProgressText(song.displayName, elapsed, song.durationSeconds);
+        }
+        text = barText;
       }
       player.onScreenDisplay.setActionBar(text);
     } catch (err) {
@@ -943,7 +1042,15 @@ function stopSoundAt(dimension, location, soundEvent, radius, listeners) {
   stopForListeners(listeners, soundEvent);
 }
 
-function startJukebox(dimension, location, song, playlist) {
+/**
+ * その台で曲を鳴らし始める。
+ *
+ * @param options.skipIntro イントロを飛ばすか。**どこから来たかで決める**
+ *   （ループの掛け直し・条件や連続再生での自動的な進みは飛ばす。人が選んだ・
+ *    リモコン・感知・レッドストーン・スキップ・予約からは鳴らす）。
+ *   曲の id で決めてはいけない理由は上の「イントロ→ループ」の節を参照。
+ */
+function startJukebox(dimension, location, song, playlist, options = {}) {
   const key = blockKey(dimension.id, location);
   cancelTimer(key);
 
@@ -1004,16 +1111,26 @@ function startJukebox(dimension, location, song, playlist) {
     sources = [blockCenter(location)];
   }
 
+  // イントロを鳴らすか。**呼び出し側が「どこから来たか」で決めた結果**を受け取るだけで、
+  // ここで曲の id を見て決めてはいけない（上の「イントロ→ループ」の節）。
+  const phase = options.skipIntro !== true && hasIntro(song) ? PHASE_INTRO : PHASE_MAIN;
+  const sound = phaseSound(song, phase);
+
   // 代表のイベント名。音量倍率 1.0 の人が聞くもので、停止と記録に使う。
   // **距離減衰なしの鳴らし方は位置のある音とは別のイベントを鳴らす。** 代表名を
   // 位置ありのまま覚えると、ワールドを読み込み直したあとに止める名前が食い違う。
+  //
+  // 🔴 **イントロ中はイントロのイベント名を覚える。** `/playsound` は撃ったら最後まで
+  // 鳴り、位置を指定して止める手段が無いので、ここを本体の名前にしておくと
+  // イントロ中に台を壊しても音が止まらない。
   const base = area
-    ? resolveVolumeEvent(song.soloVolumeEvents, song.soloSoundEvent || song.soundEvent, blockVolume)
-    : resolveVolumeEvent(song.volumeEvents, song.soundEvent, blockVolume);
+    ? resolveVolumeEvent(sound.soloVolumeEvents, sound.soloSoundEvent || sound.soundEvent, blockVolume)
+    : resolveVolumeEvent(sound.volumeEvents, sound.soundEvent, blockVolume);
 
   const entry = {
     songId: song.id,
     soundEvent: base.soundEvent,
+    phase,
     timer: undefined,
     radius,
     range,
@@ -1038,7 +1155,7 @@ function startJukebox(dimension, location, song, playlist) {
     // この経路には本人のコンテキストが無いので、距離減衰なしにはできない。
     // エリアBGM の台でもここだけは位置のある音に落ちる（鳴らないよりはよい）。
     // 覚える名前も実際に鳴らしたほうへ揃える。
-    const broadcast = resolveVolumeEvent(song.volumeEvents, song.soundEvent, blockVolume);
+    const broadcast = resolveVolumeEvent(sound.volumeEvents, sound.soundEvent, blockVolume);
     entry.soundEvent = broadcast.soundEvent;
     tryRun(
       dimension,
@@ -1046,7 +1163,7 @@ function startJukebox(dimension, location, song, playlist) {
     );
   } else {
     for (const [player, target] of targets) {
-      emitTo(player, song, blockVolume, target.source, radius, area, entry.listeners);
+      emitTo(player, sound, blockVolume, target.source, radius, area, entry.listeners);
     }
   }
 
@@ -1083,15 +1200,22 @@ export function pickNextSong(playlist, currentSongId, mode, random = Math.random
   return undefined;
 }
 
-/** 曲の終わりまであと何秒か。負の値は「もう過ぎている」。 */
+/**
+ * いま鳴っている段の終わりまであと何秒か。負の値は「もう過ぎている」。
+ * **イントロ中はイントロの実尺を見る**（本体の長さで待つと本体が始まらない）。
+ */
 function remainingSeconds(entry, song) {
+  return phaseDurationSeconds(entry, song) - elapsedSeconds(entry);
+}
+
+/** その段が始まってからの経過秒。 */
+function elapsedSeconds(entry) {
   const now = wallClockMs();
   if (now !== undefined && entry.startedAtMs !== undefined) {
-    return song.durationSeconds - (now - entry.startedAtMs) / 1000;
+    return (now - entry.startedAtMs) / 1000;
   }
   // 時刻が取れない環境ではティック換算で代用する。
-  const elapsedTicks = system.currentTick - entry.startedAtTick;
-  return song.durationSeconds - elapsedTicks / TICKS_PER_SECOND;
+  return (system.currentTick - entry.startedAtTick) / TICKS_PER_SECOND;
 }
 
 function scheduleWatch(dimension, location, song, key, entry) {
@@ -1146,6 +1270,23 @@ function scheduleWatch(dimension, location, song, key, entry) {
       return;
     }
 
+    // 🔴 イントロが鳴り終わっただけ。**曲としては終わっていない。**
+    // `advanceAfterSong` を通さないので、再生回数は数え直されず、連続再生も
+    // 進まず、予約も消費されない。曲名の札も同じ曲のままなので出し直すだけ。
+    // 音量段階・エリア／位置ありの判定・スピーカーの扱いは startJukebox を
+    // そのまま通すことで本体と同じ経路になる（イントロの音もそこで止まる）。
+    if (entry.phase === PHASE_INTRO) {
+      startJukebox(dimension, location, song, entry.playlist, { skipIntro: true });
+      // 停止に使う名前をワールドにも書き直す。イントロの名前のままだと、
+      // ワールドを読み込み直したあとに本体を止められない。
+      setJukeboxLastSong(dimension.id, location, song.id, lastSoundEventOf(key, song));
+      // レッドストーンの「最後まで鳴らす」印は本体へ引き継ぐ（イントロの終わりは
+      // 曲の終わりではないので、ここで畳んではいけない）。
+      const main = active.get(key);
+      if (main && entry.stopAtEnd) main.stopAtEnd = true;
+      return;
+    }
+
     // レッドストーン信号が切れたが「最後まで鳴らす」設定で見送っていた場合、
     // ここまで来て初めて曲が終わる。予約・連続再生・ループより優先して畳む。
     if (entry.stopAtEnd) {
@@ -1170,10 +1311,10 @@ function finishJukebox(dimension, location, key) {
  * 間のあいだも `active` に「待っている」印の入った状態を置いておく。空にすると、
  * 感知やレッドストーンの巡回が「止まっている」と見て頭から鳴らし直してしまう。
  */
-function startNextSong(dimension, location, key, entry, nextSong, playlist) {
+function startNextSong(dimension, location, key, entry, nextSong, playlist, skipIntro = false) {
   const gapSeconds = getSongGapSeconds(dimension.id, location);
   if (gapSeconds <= 0) {
-    startJukebox(dimension, location, nextSong, playlist);
+    startJukebox(dimension, location, nextSong, playlist, { skipIntro });
     setJukeboxLastSong(dimension.id, location, nextSong.id, lastSoundEventOf(key, nextSong));
     return { advanced: true, songId: nextSong.id };
   }
@@ -1202,7 +1343,7 @@ function startNextSong(dimension, location, key, entry, nextSong, playlist) {
     // 待っているあいだに止められた・別の曲に差し替わったなら何もしない。
     if (active.get(key) !== waiting) return;
     active.delete(key);
-    startJukebox(dimension, location, nextSong, playlist);
+    startJukebox(dimension, location, nextSong, playlist, { skipIntro });
     setJukeboxLastSong(dimension.id, location, nextSong.id, lastSoundEventOf(key, nextSong));
   }, Math.max(1, Math.round(gapSeconds * TICKS_PER_SECOND)));
 
@@ -1222,22 +1363,45 @@ function startNextSong(dimension, location, key, entry, nextSong, playlist) {
 function advanceAfterSong(dimension, location, key, entry, song, options = {}) {
   const skipping = options.skip === true;
 
+  // イントロを鳴らすかは「これから鳴らす曲が、今鳴っていた曲と同じか」で決める。
+  //
+  // **違う曲へ移るならイントロから鳴らす。** 作った人がイントロを付けたのは
+  // その曲の入りを聞かせたいからで、連続再生やプレイリストで 2 曲目以降だけ
+  // イントロが消えるのでは、付けた意味が無い。
+  // **同じ曲へ戻るのはループの掛け直しなので飛ばす**（毎周イントロが鳴ると曲が伸びる）。
+  //
+  // 人が選んだ・リモコン・感知・レッドストーンの経路は**ここを通らない**ので、
+  // 同じ曲を選び直したときは常にイントロから鳴る（`startJukebox` の既定が「鳴らす」）。
+  // **ここで曲の id を見てよいのは、この関数が「自動で次へ進む」経路しか扱っていないため。**
+  // 入口の判断（人が鳴らしたのか、流れの続きなのか）は呼び出し側に残っている。
+  const skipIntroFor = (nextSong) => nextSong.id === entry.songId;
+
   // 予約待ちの曲があれば、連続再生の設定より先にそちらを鳴らす。
   const queued = popQueuedSong(dimension.id, location);
-  if (queued) return startNextSong(dimension, location, key, entry, queued, entry.playlist);
+  if (queued) {
+    return startNextSong(
+      dimension,
+      location,
+      key,
+      entry,
+      queued,
+      entry.playlist,
+      skipIntroFor(queued)
+    );
+  }
 
   // 条件（戦闘・天候・時刻）で曲を決めている台なら、連続再生より先にそちらを見る。
   // 「夜はこの曲」と決めた台が連続再生で勝手に別の曲へ移ると、設定した意味が無くなる。
   const conditioned = conditionSongFor(dimension, location);
   if (conditioned) {
     if (conditioned.id !== entry.songId) {
-      return startNextSong(dimension, location, key, entry, conditioned, entry.playlist);
+      return startNextSong(dimension, location, key, entry, conditioned, entry.playlist, skipIntroFor(conditioned));
     }
     // 条件に合う曲が今の曲そのもの。通常はループ設定だけ見て畳むが、
     // スキップなら同じ曲へ戻さず連続再生の判断へ落とす。
     if (!skipping) {
       if (resolveLoop(song.loop, getJukeboxLoopMode(dimension.id, location))) {
-        return startNextSong(dimension, location, key, entry, song, entry.playlist);
+        return startNextSong(dimension, location, key, entry, song, entry.playlist, skipIntroFor(song));
       }
       finishJukebox(dimension, location, key);
       return { advanced: false };
@@ -1251,12 +1415,12 @@ function advanceAfterSong(dimension, location, key, entry, song, options = {}) {
   // 次の曲からちゃんと反映される。
   const upcoming = playlistFor(dimension.id, location, playlistMode, entry.playlist);
   const next = pickNextSong(upcoming, entry.songId, playlistMode);
-  if (next) return startNextSong(dimension, location, key, entry, next, upcoming);
+  if (next) return startNextSong(dimension, location, key, entry, next, upcoming, skipIntroFor(next));
 
   // ループするかは曲の切れ目で読み直す。こうすると再生中に設定を変えても
   // 「次の切れ目から」効く（鳴っている曲を途中で切らない）。
   if (!skipping && resolveLoop(song.loop, getJukeboxLoopMode(dimension.id, location))) {
-    return startNextSong(dimension, location, key, entry, song, entry.playlist);
+    return startNextSong(dimension, location, key, entry, song, entry.playlist, skipIntroFor(song));
   }
 
   // ループしない曲は鳴り終わったので、見張りも状態も畳む。
@@ -1423,17 +1587,26 @@ export function resolveVolumeEvent(events, baseEvent, volume) {
   return { soundEvent: baseEvent, commandVolume: volume };
 }
 
-function startSoloPlaysound(player, song, volume) {
+function startSoloPlaysound(player, song, volume, options = {}) {
   cancelSoloTimer(player.id);
 
   // ブロック側と同じ理由で、掛け直す前に前の音を止める（playback.js の
   // startJukebox の説明を参照）。ループの繋ぎ目で二重に鳴るのを防ぐ。
+  // イントロから本体へ移るときも、ここで止まるのはイントロのイベント名。
   const previous = soloActive.get(player.id);
   if (previous) {
     tryRun(player, buildSoloStopSoundCommand(previous.soundEvent));
   }
 
-  const resolved = resolveVolumeEvent(song.soloVolumeEvents, soloEventOf(song), volume);
+  // 台と同じで、イントロを鳴らすかは呼び出し側が決める（ループの掛け直しと
+  // 条件での曲変えは飛ばし、人が選んだときは鳴らす）。
+  const phase = options.skipIntro !== true && hasIntro(song) ? PHASE_INTRO : PHASE_MAIN;
+  const sound = phaseSound(song, phase);
+  const resolved = resolveVolumeEvent(
+    sound.soloVolumeEvents,
+    sound.soloSoundEvent || sound.soundEvent,
+    volume
+  );
   const soundEvent = resolved.soundEvent;
   const result = tryRun(
     player,
@@ -1443,6 +1616,7 @@ function startSoloPlaysound(player, song, volume) {
   const entry = {
     songId: song.id,
     soundEvent,
+    phase,
     timer: undefined,
     startedAtMs: wallClockMs(),
     startedAtTick: system.currentTick,
@@ -1463,6 +1637,13 @@ function startSoloPlaysound(player, song, volume) {
         return;
       }
 
+      // イントロが鳴り終わっただけ。曲は続いているので、条件もループも見ない
+      // （再生回数は playSolo が数えているのでここを通っても増えない）。
+      if (entry.phase === PHASE_INTRO) {
+        startSoloPlaysound(player, song, volume, { skipIntro: true });
+        return;
+      }
+
       // 個人BGM も条件で曲を変える。台と同じく**曲の切れ目でだけ**見る
       // （鳴っている曲を地下に入った瞬間に切ると「勝手に止まった」にしか見えない）。
       // 台と違って「地下」が使えるのは、動くのがプレイヤーのほうだから。
@@ -1471,14 +1652,17 @@ function startSoloPlaysound(player, song, volume) {
         startSoloPlaysound(
           player,
           conditioned,
-          effectiveVolume(conditioned.volume, getSoloVolume(player))
+          effectiveVolume(conditioned.volume, getSoloVolume(player)),
+          // 条件で勝手に切り替わる曲は流れの続き。台と同じくイントロは飛ばす。
+          { skipIntro: true }
         );
         setSoloLastSong(player, conditioned.id);
         return;
       }
 
       if (resolveLoop(song.loop, getSoloLoopMode(player))) {
-        startSoloPlaysound(player, song, volume);
+        // ループはループ部だけを掛け直す（毎周イントロが鳴ると曲が伸びる）。
+        startSoloPlaysound(player, song, volume, { skipIntro: true });
         return;
       }
       soloActive.delete(player.id);
@@ -1525,6 +1709,17 @@ export function playSolo(player, song) {
   }
 
   const loop = resolveLoop(song.loop, getSoloLoopMode(player));
+
+  // **`/music` 方式ではイントロを扱えない。** ループをネイティブに任せているので、
+  // 「イントロを 1 回だけ鳴らしてから本体をループ」に割り込む余地が無い。
+  // 黙って落とすと「イントロを付けたのに鳴らない」で終わるので理由を出す。
+  if (mode !== SOLO_MODE_PLAYSOUND && hasIntro(song)) {
+    console.warn(
+      `[bgmjb] 個人BGMの鳴らし方が /music のため、曲 ${song.id} のイントロは鳴らしません` +
+        "（/music はループをゲーム側に任せるので、途中で本体へ切り替えられません）。"
+    );
+  }
+
   const musicEvent = resolveVolumeEvent(song.soloVolumeEvents, soloEventOf(song), volume);
   const result =
     mode === SOLO_MODE_PLAYSOUND
@@ -1612,6 +1807,65 @@ export function stopJukebox(dimension, location) {
 
   stopSoundAt(dimension, location, soundEvent, radius, entry && entry.listeners);
   return soundEvent;
+}
+
+/**
+ * 今鳴っている台の一覧。**メモリ上の再生状態（`active`）から作る。**
+ *
+ * **「曲間の間」で待っている台も含める。** 止める対象だし、一覧から消えると
+ * 「鳴っているはずの台が出てこない」ことになる（待っている台は `phase` が入らない）。
+ * ワールドを読み込み直すと `active` は空になるので、その前から鳴っていた音は
+ * ここには出ない（止めるのは台のメニューから）。
+ *
+ * @returns {Array<{key:string, dimensionId:string, location:{x,y,z}, songId:string,
+ *                  phase:string|undefined, area:boolean, listenerCount:number}>}
+ */
+export function listActiveJukeboxes() {
+  const list = [];
+  for (const [key, entry] of active) {
+    const parsed = parseBlockKey(key);
+    // 壊れたキーは出さない（座標が分からなければ画面にも出せない）。
+    if (!parsed) continue;
+    list.push({
+      key,
+      dimensionId: parsed.dimensionId,
+      location: parsed.location,
+      songId: entry.songId,
+      phase: entry.phase,
+      area: Boolean(entry.area),
+      listenerCount: entry.listeners ? entry.listeners.size : 0,
+    });
+  }
+  return list;
+}
+
+/**
+ * 鳴っている台を全部止める。
+ *
+ * **止め方は書き分けず、台ごとに `stopJukebox` を呼ぶ。** 停止は「半径で撃つぶん」と
+ * 「覚えている聞き手ごとに撃つぶん」の両方が要るうえ、札の片付けとタイマーの
+ * 取り消しも付いてくる。ここに 2 つ目の止め方を書くと、片方だけ直す日が来る。
+ *
+ * @returns {number} 止めた台の数
+ */
+export function stopAllJukeboxes() {
+  let stopped = 0;
+  // `stopJukebox` は反復中の `active` から要素を消すので、キーの写しを先に取る。
+  for (const key of [...active.keys()]) {
+    const parsed = parseBlockKey(key);
+    if (!parsed) {
+      active.delete(key);
+      continue;
+    }
+    try {
+      stopJukebox(world.getDimension(parsed.dimensionId), parsed.location);
+      stopped += 1;
+    } catch (err) {
+      // そのディメンションが引けないだけ。他の台は止める。
+      console.warn(`[bgmjb] 台を止められませんでした: ${key} (${err})`);
+    }
+  }
+  return stopped;
 }
 
 /**

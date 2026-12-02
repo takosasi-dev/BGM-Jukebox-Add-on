@@ -40,6 +40,47 @@ function exists(file) {
   return fs.existsSync(file);
 }
 
+/**
+ * `scripts/constants.js` に書いてある数値の定数をそのまま読む。
+ *
+ * 上限値をこちらにも書き写すと、片方だけ直したときに静かに食い違う
+ * （検査は通るのにアドオン側で切られる、逆も起きる）。正本は constants.js。
+ */
+let constantsSource;
+function scriptConstant(name) {
+  if (constantsSource === undefined) {
+    constantsSource = fs.readFileSync(path.join(BP, "scripts", "constants.js"), "utf8");
+  }
+  const found = new RegExp(`^export const ${name} = (-?\\d+(?:\\.\\d+)?);`, "m").exec(
+    constantsSource
+  );
+  if (!found) {
+    fail(`scripts/constants.js に ${name} の定義が見つかりません。`);
+    return undefined;
+  }
+  return Number(found[1]);
+}
+
+/**
+ * ゲーム内に出す文字のうち、実機で □ になるものを拾う。
+ *
+ * Minecraft のフォントは JIS ではない。`← → ★ ☆ ♪ ⚙ ⚡` は JIS X 0208 に
+ * 入っていても実機では □ になる（`引き継ぎメモ.md` 4 章で確認済み）。
+ * 通すのは ASCII・ひらがな・カタカナ・漢字と、ゲーム内の日本語で普通に使う
+ * 句読点（、。「」々〆〇）だけ。歌詞はそのままアクションバーに出るので、
+ * ここを抜けると本人の画面が □ の列になる。
+ */
+const GAME_TEXT_OK =
+  /^[\x20-\x7E、。々-〇「」ぁ-ゟ゠-ヿ一-鿿]$/;
+function unsupportedGameChars(text) {
+  const bad = [];
+  // Array.from でコードポイント単位に割る（絵文字を半分に割らないため）。
+  for (const ch of Array.from(typeof text === "string" ? text : "")) {
+    if (!GAME_TEXT_OK.test(ch) && !bad.includes(ch)) bad.push(ch);
+  }
+  return bad;
+}
+
 // --- マニフェスト ------------------------------------------------------------
 
 function checkManifests() {
@@ -610,7 +651,112 @@ function checkSoundsAndCatalog() {
       if (song.volume !== undefined && (song.volume < 0 || song.volume > 1)) {
         fail(`曲 ${song.id} の volume が 0.0〜1.0 の範囲外です（${song.volume}）。`);
       }
+      checkSongIntro(song, known);
+      checkSongLyrics(song);
     }
+  }
+}
+
+/**
+ * イントロ（イントロ→ループ）の指定。
+ *
+ * 片方だけ書いてあるのは**エラーにしない** — アドオン側はイントロ無しに倒して
+ * 曲は鳴らすので、パックとして壊れてはいない。ただし「イントロを付けたつもりが
+ * 鳴っていない」を黙って通すと気づけないので警告する。
+ */
+function checkSongIntro(song, known) {
+  const event = song.intro_sound_event;
+  const duration = song.intro_duration_seconds;
+  const hasEvent = event !== undefined && event !== null;
+  const hasDuration = duration !== undefined && duration !== null;
+  if (!hasEvent && !hasDuration) return;
+
+  if (hasEvent && !hasDuration) {
+    warn(
+      `曲 ${song.id} に intro_sound_event があるのに intro_duration_seconds がありません。` +
+        `イントロ無しとして扱われます。`
+    );
+  }
+  if (!hasEvent && hasDuration) {
+    warn(
+      `曲 ${song.id} に intro_duration_seconds があるのに intro_sound_event がありません。` +
+        `イントロ無しとして扱われます。`
+    );
+  }
+  if (hasDuration && !(typeof duration === "number" && duration > 0)) {
+    warn(
+      `曲 ${song.id} の intro_duration_seconds が 0 以下です（${duration}）。` +
+        `イントロ無しとして扱われます。`
+    );
+  }
+  if (hasEvent && !known.has(event)) {
+    warn(
+      `曲 ${song.id} が未定義のサウンドイベント "${event}" をイントロに指しています` +
+        `（sound_definitions.json か known_external_sound_events に足してください）。` +
+        `イントロ無しとして扱われます。`
+    );
+  }
+  const solo = song.intro_solo_sound_event;
+  if (solo !== undefined && solo !== null && !known.has(solo)) {
+    warn(
+      `曲 ${song.id} が未定義の intro_solo_sound_event "${solo}" を参照しています。` +
+        `個人BGMのイントロは位置ありのイベントで代用されます。`
+    );
+  }
+}
+
+/**
+ * 歌詞。形の崩れも、実機で □ になる文字も、ここで拾う。
+ * どれも曲は再生できるのでエラーではなく警告（アドオン側も曲は除外しない）。
+ */
+function checkSongLyrics(song) {
+  const lyrics = song.lyrics;
+  if (lyrics === undefined || lyrics === null) return;
+  if (!Array.isArray(lyrics)) {
+    warn(`曲 ${song.id} の lyrics が配列ではありません。歌詞なしとして扱われます。`);
+    return;
+  }
+
+  const maxLines = scriptConstant("MAX_LYRIC_LINES");
+  const maxLength = scriptConstant("MAX_LYRIC_LENGTH");
+  if (maxLines !== undefined && lyrics.length > maxLines) {
+    warn(
+      `曲 ${song.id} の歌詞の行数が上限 ${maxLines} を超えています（${lyrics.length}行）。` +
+        `${maxLines}行目までが読み込まれます。`
+    );
+  }
+
+  const badChars = [];
+  for (const [index, entry] of lyrics.entries()) {
+    if (!Array.isArray(entry) || entry.length !== 2) {
+      warn(`曲 ${song.id} の歌詞 ${index + 1} 行目が [秒, "行"] の形ではありません。その行だけ除外されます。`);
+      continue;
+    }
+    const [at, text] = entry;
+    if (!(typeof at === "number" && Number.isFinite(at) && at >= 0)) {
+      warn(`曲 ${song.id} の歌詞 ${index + 1} 行目の秒が不正です（${at}）。その行だけ除外されます。`);
+      continue;
+    }
+    if (typeof text !== "string") {
+      warn(`曲 ${song.id} の歌詞 ${index + 1} 行目が文字列ではありません。その行だけ除外されます。`);
+      continue;
+    }
+    if (maxLength !== undefined && text.length > maxLength) {
+      warn(
+        `曲 ${song.id} の歌詞 ${index + 1} 行目が ${maxLength} 文字を超えています（${text.length}文字）。` +
+          `${maxLength} 文字までが表示されます。`
+      );
+    }
+    for (const ch of unsupportedGameChars(text)) {
+      if (!badChars.includes(ch)) badChars.push(ch);
+    }
+  }
+
+  if (badChars.length > 0) {
+    warn(
+      `曲 ${song.id} の歌詞に、実機で □ になる文字が入っています: ${badChars.join(" ")}` +
+        `（ゲーム内に出せるのは日本語と ASCII だけです。記号は使えません）。`
+    );
   }
 }
 
@@ -725,4 +871,18 @@ function main() {
   console.log(`OK  検査を通過しました（警告 ${warnings.length} 件）。`);
 }
 
-main();
+/** テスト用。曲 1 曲ぶんのイントロ・歌詞の検査を走らせ、出た警告だけを返す。 */
+function checkSongForTest(song, knownEvents) {
+  const before = warnings.length;
+  checkSongIntro(song, new Set(knownEvents || []));
+  checkSongLyrics(song);
+  return warnings.splice(before);
+}
+
+// イントロ・歌詞の検査はテストから直接叩けるようにする（ハーネス側で押さえるため）。
+// `node tools/validate.cjs` として走らせたときだけ検査本体を動かす。
+module.exports = { unsupportedGameChars, scriptConstant, checkSongForTest };
+
+if (require.main === module) {
+  main();
+}

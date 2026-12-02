@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
-from . import audio, paths, preferences
+from . import audio, lyrics as lyrics_module, paths, preferences
 from . import db as db_module
 from .limits import MAX_CATEGORIES, MAX_SONGS_PER_CATEGORY
 from .models import Addon, Song
@@ -73,7 +73,12 @@ def safe_filename(name: str) -> str:
 # --- 生成物のレンダリング -----------------------------------------------------
 
 
-def build_catalog_dict(addon: Addon, included: dict, durations: Optional[dict] = None) -> dict:
+def build_catalog_dict(
+    addon: Addon,
+    included: dict,
+    durations: Optional[dict] = None,
+    intro_durations: Optional[dict] = None,
+) -> dict:
     """アドオン本体の仕様書 5.1 のスキーマに合わせたカタログを組み立てる。
 
     `included` は「生成に含めた曲」の song.id 集合。変換に失敗して外した曲は
@@ -87,12 +92,23 @@ def build_catalog_dict(addon: Addon, included: dict, durations: Optional[dict] =
     `durations` は「実際にパックへ入れた .ogg の長さ」（song.id -> 秒）。
     無音カットのように長さが変わる加工を掛けた場合、登録時に測った値のままだと
     アドオン側のループが実尺とずれるので、こちらを優先して書く。
+
+    `intro_durations` は「イントロの .ogg がパックに入った曲」（song.id -> 実尺）。
+    **この辞書に居ることがイントロを出す条件。** イントロだけ変換に失敗した曲に
+    `intro_sound_event` を書くと、アドオン側が定義の無いイベントを鳴らそうとする。
+
+    **イントロも歌詞も、持たない曲には項目自体を出さない。** 既存のパックとの
+    差分を無駄に増やさないため（この項目が無いカタログも今までどおり読める）。
     """
     durations = durations or {}
+    intro_durations = intro_durations or {}
     categories = []
     for category in addon.categories:
-        songs = [
-            {
+        songs = []
+        for song in category.songs:
+            if song.id not in included:
+                continue
+            entry = {
                 "id": song.slug,
                 "display_name": song.display_name,
                 "sound_event": song.sound_event_id,
@@ -102,9 +118,17 @@ def build_catalog_dict(addon: Addon, included: dict, durations: Optional[dict] =
                 "loop": bool(song.loop),
                 "volume": 1,
             }
-            for song in category.songs
-            if song.id in included
-        ]
+            if song.id in intro_durations:
+                entry["intro_sound_event"] = intro_sound_event_id(song)
+                entry["intro_solo_sound_event"] = intro_solo_sound_event_id(song)
+                # イントロの**実尺**を書く。ここがずれると、アドオン側が本体へ
+                # 切り替える時刻を間違える（早すぎればイントロが途中で切れ、
+                # 遅すぎれば無音が挟まる）。
+                entry["intro_duration_seconds"] = _number(intro_durations[song.id])
+            lines = lyrics_module.catalog_lines(song.lyrics)
+            if lines:
+                entry["lyrics"] = lines
+            songs.append(entry)
         if not songs:
             # 曲が残らなかったカテゴリは本体側でも非表示（FR-9）なので出さない。
             continue
@@ -143,13 +167,23 @@ def solo_sound_event_id(song: Song) -> str:
     return f"{song.sound_event_id}.solo"
 
 
+def intro_sound_event_id(song: Song) -> str:
+    """イントロ（位置あり）のサウンドイベント名。"""
+    return f"{song.sound_event_id}.intro"
+
+
+def intro_solo_sound_event_id(song: Song) -> str:
+    """イントロ（個人BGM型・非位置）のサウンドイベント名。"""
+    return f"{solo_sound_event_id(song)}.intro"
+
+
 def volume_variant_id(base_event: str, percent: int) -> str:
     return f"{base_event}.v{percent}"
 
 
-def _sound_entry(song: Song, volume: float, is_3d: bool) -> dict:
+def _sound_entry(song: Song, volume: float, is_3d: bool, suffix: str = "") -> dict:
     entry = {
-        "name": f"{SOUND_DIR}/{song.slug}",
+        "name": f"{SOUND_DIR}/{song.slug}{suffix}",
         "stream": True,
         "volume": round(volume, 3),
         "load_on_low_memory": False,
@@ -159,7 +193,20 @@ def _sound_entry(song: Song, volume: float, is_3d: bool) -> dict:
     return entry
 
 
-def build_sound_definitions(addon: Addon, included: dict) -> dict:
+#: イントロ用 .ogg のファイル名につける印。本体は `<slug>.ogg`、イントロは
+#: `<slug>-intro.ogg`。`sound_definitions.json` の `name` もこれに合わせる。
+#:
+#: 🔴 **ハイフンであることに意味がある。** `slugify` は英数字以外を `_` に畳むので
+#: slug に `-` は現れない。`_intro` にすると、`X.wav` と `X_intro.wav` を取り込んだ人の
+#: 「X のイントロ」と「X_intro の本体」が同じファイル名になって上書きし合う
+#: （**イントロとループを別ファイルで持っている人はまさにその名前を付ける**ので、
+#: この機能を使う人ほど踏む）。ハイフンなら衝突が起こりえない。
+INTRO_SUFFIX = "-intro"
+
+
+def build_sound_definitions(
+    addon: Addon, included: dict, intro_included: Optional[dict] = None
+) -> dict:
     """サウンドイベント定義。曲ごとに「モード × 音量」ぶんのイベントを作る。
 
     **カテゴリは record 固定。** `"music"` にすると BGM チャンネル（非位置・2D）で
@@ -178,6 +225,13 @@ def build_sound_definitions(addon: Addon, included: dict) -> dict:
     刻みはプロジェクトの設定（既定 1%）。
 
     どのイベントも同じ .ogg を指すので、音声ファイルは増えない。
+
+    **イントロを持つ曲だけは .ogg が 2 本になる**（本体とイントロ）。
+    イントロ側にも本体と**同じ段階ぶん**のイベントを作る。段階を減らすと、
+    音量を絞った人のイントロだけ元の音量で鳴る。
+
+    `intro_included` は「イントロの .ogg がパックに入った曲」の集合
+    （`None` なら `song.has_intro()` で判断する。音声を作る前の見積り用）。
     """
     step = VOLUME_STEP_BY_KEY.get(addon.volume_step, VOLUME_STEP_BY_KEY[DEFAULT_VOLUME_STEP_KEY])
     percents = (100,) + volume_percents(step)
@@ -188,26 +242,37 @@ def build_sound_definitions(addon: Addon, included: dict) -> dict:
             if song.id not in included:
                 continue
 
-            base = song.sound_event_id
-            solo = solo_sound_event_id(song)
+            has_intro = (
+                song.has_intro() if intro_included is None else song.id in intro_included
+            )
+            pairs = [(song.sound_event_id, solo_sound_event_id(song), "")]
+            if has_intro:
+                pairs.append(
+                    (
+                        intro_sound_event_id(song),
+                        intro_solo_sound_event_id(song),
+                        INTRO_SUFFIX,
+                    )
+                )
 
-            for percent in percents:
-                level = percent / 100.0
-                positional_id = base if percent == 100 else volume_variant_id(base, percent)
-                solo_id = solo if percent == 100 else volume_variant_id(solo, percent)
+            for base, solo, suffix in pairs:
+                for percent in percents:
+                    level = percent / 100.0
+                    positional_id = base if percent == 100 else volume_variant_id(base, percent)
+                    solo_id = solo if percent == 100 else volume_variant_id(solo, percent)
 
-                definitions[positional_id] = {
-                    "category": "record",
-                    "sounds": [_sound_entry(song, level, is_3d=True)],
-                }
-                definitions[solo_id] = {
-                    "category": "record",
-                    # 位置を持たせない。is3D が効かない環境でも減衰しないよう、
-                    # 最大音量で聞こえる距離も併せて広げておく。
-                    "min_distance": 9999.0,
-                    "max_distance": 10000.0,
-                    "sounds": [_sound_entry(song, level, is_3d=False)],
-                }
+                    definitions[positional_id] = {
+                        "category": "record",
+                        "sounds": [_sound_entry(song, level, is_3d=True, suffix=suffix)],
+                    }
+                    definitions[solo_id] = {
+                        "category": "record",
+                        # 位置を持たせない。is3D が効かない環境でも減衰しないよう、
+                        # 最大音量で聞こえる距離も併せて広げておく。
+                        "min_distance": 9999.0,
+                        "max_distance": 10000.0,
+                        "sounds": [_sound_entry(song, level, is_3d=False, suffix=suffix)],
+                    }
     return {"format_version": "1.14.0", "sound_definitions": definitions}
 
 
@@ -848,7 +913,15 @@ def reload_sources(
     return report
 
 
-def song_audio_options(addon: Addon, song: Song) -> audio.AudioOptions:
+#: `song_audio_options` の `part`。イントロを持つ曲は .ogg を 2 本に分ける。
+PART_FULL = "full"
+PART_INTRO = "intro"
+PART_MAIN = "main"
+
+
+def song_audio_options(
+    addon: Addon, song: Song, part: str = PART_FULL
+) -> audio.AudioOptions:
     """その曲を .ogg にするときの加工内容。
 
     音量と区間・フェードは曲ごと、ラウドネス正規化とモノラル化と音質は
@@ -858,18 +931,48 @@ def song_audio_options(addon: Addon, song: Song) -> audio.AudioOptions:
     全体の無音カットは「まとめて雑に落とす」手段で、音源エディタで自分で決めた
     開始位置より手前から無音判定で削られると、なぜそこが消えたのかを説明できなく
     なる（音源エディタ設計書 7章）。曲ごとの指定のほうを優先する。
+
+    `part` はイントロを持つ曲のどちらを作るか:
+
+    * `PART_FULL` … 曲まるごと（試聴や波形の描画。イントロは考えない）
+    * `PART_INTRO` … `[edit_start, intro_end)`
+    * `PART_MAIN` … `[intro_end, edit_end)`
+
+    イントロを持たない曲ではどれも同じものを返す（呼ぶ側が場合分けしないため）。
+
+    🔴 **フェードインはイントロ側、フェードアウトは本体側へ割り振る。**
+    両方に掛けると、イントロから本体へ移る繋ぎ目で音が凹む
+    （イントロの終わりで消えて、本体の頭でまた上がってくる）。
+
+    **切り出すときは `trim_silence` も落とす。** 自分でイントロの切れ目を
+    決めているのに、その手前から無音判定で削られたら繋ぎ目がずれる
+    （区間を指定したときと同じ理由）。
     """
     has_edits = song.has_edits()
+    slicing = part in (PART_INTRO, PART_MAIN) and song.has_intro()
+
+    start = float(song.edit_start or 0.0)
+    end = song.edit_end
+    fade_in = float(song.fade_in or 0.0)
+    fade_out = float(song.fade_out or 0.0)
+    if slicing:
+        if part == PART_INTRO:
+            end = float(song.intro_end)
+            fade_out = 0.0
+        else:
+            start = float(song.intro_end)
+            fade_in = 0.0
+
     return audio.AudioOptions(
         volume=float(song.volume),
         normalize_loudness=bool(addon.normalize_loudness),
         mono=bool(addon.mono),
         quality=audio.QUALITY_BY_KEY.get(addon.audio_quality, audio.DEFAULT_QUALITY),
-        trim_silence=bool(addon.trim_silence) and not has_edits,
-        start=float(song.edit_start or 0.0),
-        end=song.edit_end,
-        fade_in=float(song.fade_in or 0.0),
-        fade_out=float(song.fade_out or 0.0),
+        trim_silence=bool(addon.trim_silence) and not has_edits and not slicing,
+        start=start,
+        end=end,
+        fade_in=fade_in,
+        fade_out=fade_out,
         equalizer=song.equalizer,
         effects=song.effects,
         cuts=tuple(song.cuts or ()),
@@ -881,6 +984,15 @@ def build_cache_path(addon: Addon, song: Song) -> Path:
     return paths.project_build_dir(addon.id, addon.slug) / f"{song.slug}.ogg"
 
 
+def intro_build_cache_path(addon: Addon, song: Song) -> Path:
+    """イントロの加工済み .ogg の置き場所（`<slug>_intro.ogg`）。
+
+    本体と同じフォルダに置く。`build_key` はイントロも含めた 1 本で持つので、
+    イントロを付け替えれば本体も一緒に作り直される（片方だけ古いのが残らない）。
+    """
+    return paths.project_build_dir(addon.id, addon.slug) / f"{song.slug}{INTRO_SUFFIX}.ogg"
+
+
 def remove_build_cache(addon: Addon, song: Song) -> bool:
     """1曲ぶんの加工済み .ogg を捨てる。曲を削除したときに呼ぶ。
 
@@ -889,14 +1001,15 @@ def remove_build_cache(addon: Addon, song: Song) -> bool:
     曲を消した拍子に音源そのものが消えるのは割に合わない
     （そちらは「使っていない音声を整理」で明示的に消す）。
     """
-    cached = build_cache_path(addon, song)
-    try:
-        if cached.is_file():
-            cached.unlink()
-            return True
-    except OSError:
-        pass
-    return False
+    removed = False
+    for cached in (build_cache_path(addon, song), intro_build_cache_path(addon, song)):
+        try:
+            if cached.is_file():
+                cached.unlink()
+                removed = True
+        except OSError:
+            pass
+    return removed
 
 
 def sweep_build_cache(addon: Addon) -> int:
@@ -912,7 +1025,7 @@ def sweep_build_cache(addon: Addon) -> int:
     alive = {song.slug for category in addon.categories for song in category.songs}
     removed = 0
     for path in directory.glob("*.ogg"):
-        if path.stem in alive:
+        if cache_stem_slug(path.stem) in alive:
             continue
         try:
             path.unlink()
@@ -920,6 +1033,18 @@ def sweep_build_cache(addon: Addon) -> int:
         except OSError:
             pass
     return removed
+
+
+def cache_stem_slug(stem: str) -> str:
+    """`build/` のファイル名から曲の slug を割り出す。
+
+    **イントロは `<slug>-intro.ogg` という別ファイル。** ここで印を外さずに
+    「slug と一致するか」だけで見ると、**生成のたびにイントロの加工済み
+    ファイルが「知らない曲」として捨てられる**（差分再生成が毎回外れる）。
+    """
+    if stem.endswith(INTRO_SUFFIX):
+        return stem[: -len(INTRO_SUFFIX)]
+    return stem
 
 
 @dataclass
@@ -970,7 +1095,8 @@ def find_unused_audio(db) -> List[UnusedFile]:
             if not folder.is_dir():
                 continue
             for path in sorted(folder.glob("*.ogg")):
-                if path.stem in slugs:
+                # `build/` にはイントロの `<slug>_intro.ogg` も居る。
+                if cache_stem_slug(path.stem) in slugs or path.stem in slugs:
                     continue
                 found.append(
                     UnusedFile(path, path.stat().st_size, f"削除された曲の{label}（{path.stem}）")
@@ -1021,30 +1147,34 @@ def build_key(addon: Addon, song: Song) -> str:
     options = song_audio_options(addon, song)
     original = Path(song.source_file_path)
     managed = _managed_audio_path(addon, song)
-    payload = json.dumps(
-        [
-            round(options.volume, 6),
-            options.normalize_loudness,
-            options.mono,
-            options.quality,
-            options.trim_silence,
-            round(options.start, 4),
-            None if options.end is None else round(options.end, 4),
-            round(options.fade_in, 4),
-            round(options.fade_out, 4),
-            # イコライザも鍵に混ぜる。混ぜ忘れると、EQ を変えても
-            # 前回の加工済みファイルが使い回されて「変えたのに音が変わらない」になる。
-            options.equalizer.to_json() if options.equalizer is not None else "",
-            # エフェクトも同じ理由で混ぜる（混ぜ忘れると
-            # 「速さを変えたのに前の .ogg が使い回される」ことになる）。
-            options.effects.to_json() if options.effects is not None else "",
-            db_module.dump_cuts(options.cuts),
-            [str(original), *db_module.source_stat(original)],
-            [str(managed), *db_module.source_stat(managed)],
-        ],
-        ensure_ascii=False,
-    )
-    return hashlib.sha1(payload.encode("utf-8")).hexdigest()
+    payload = [
+        round(options.volume, 6),
+        options.normalize_loudness,
+        options.mono,
+        options.quality,
+        options.trim_silence,
+        round(options.start, 4),
+        None if options.end is None else round(options.end, 4),
+        round(options.fade_in, 4),
+        round(options.fade_out, 4),
+        # イコライザも鍵に混ぜる。混ぜ忘れると、EQ を変えても
+        # 前回の加工済みファイルが使い回されて「変えたのに音が変わらない」になる。
+        options.equalizer.to_json() if options.equalizer is not None else "",
+        # エフェクトも同じ理由で混ぜる（混ぜ忘れると
+        # 「速さを変えたのに前の .ogg が使い回される」ことになる）。
+        options.effects.to_json() if options.effects is not None else "",
+        db_module.dump_cuts(options.cuts),
+        [str(original), *db_module.source_stat(original)],
+        [str(managed), *db_module.source_stat(managed)],
+    ]
+    # 🔴 **イントロも鍵に混ぜる。** 混ぜ忘れると、イントロを付け替えても
+    # 前回の加工済みファイルが使い回されて「変えたのに切れ目が動かない」になる。
+    #
+    # **持たない曲では末尾に足さない。** 足すと既存のプロジェクト全曲の鍵が
+    # 変わって、イントロと関係なく一度だけ全曲が作り直される。
+    if song.has_intro():
+        payload.append(["intro", round(float(song.intro_end), 4)])
+    return hashlib.sha1(json.dumps(payload, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
 def _is_usable_ogg(path: Path) -> bool:
@@ -1129,6 +1259,11 @@ class _BuiltAudio:
 
     path: Optional[Path] = None
     duration: Optional[float] = None
+    #: イントロを持つ曲だけ入る（`<slug>_intro.ogg` と、その実尺）。
+    #: **`intro_path` が None ならイントロはパックに入らない** —
+    #: カタログにもサウンドイベントにも出さない判断をここでする。
+    intro_path: Optional[Path] = None
+    intro_duration: Optional[float] = None
     key: Optional[str] = None
     cached: bool = False
     warnings: List[str] = field(default_factory=list)
@@ -1148,15 +1283,41 @@ def _build_song_audio(addon: Addon, song: Song) -> _BuiltAudio:
     result = _BuiltAudio()
     key = build_key(addon, song)
     cached = build_cache_path(addon, song)
+    intro_cached = intro_build_cache_path(addon, song)
+    has_intro = song.has_intro()
 
-    if song.build_key and song.build_key == key and _is_usable_ogg(cached):
+    if song.intro_end is not None and not has_intro:
+        # **黙ってイントロ無しにしない。** 元ファイルを短いものへ差し替えると
+        # 起こりうるし、気づけるのは「実機でイントロが鳴らない」でしかない。
+        result.warnings.append(
+            f"「{song.display_name}」: イントロの終わり（{float(song.intro_end):.2f} 秒）が"
+            "使う区間の外にあるので、イントロなしで作りました。"
+        )
+
+    if (
+        song.build_key
+        and song.build_key == key
+        and _is_usable_ogg(cached)
+        and (not has_intro or _is_usable_ogg(intro_cached))
+    ):
         result.path = cached
         result.duration = song.build_duration
         result.key = key
         result.cached = True
+        if has_intro:
+            # **イントロの実尺は DB に控えていないので、ここで測る。**
+            # 列を増やさない代わりに ffprobe を 1 回だけ余分に呼ぶ
+            # （イントロを持つ曲だけ・1 回だけなので、差分再生成の意味は残る）。
+            result.intro_path = intro_cached
+            result.intro_duration = measure_packed_duration(
+                intro_cached,
+                song,
+                song_audio_options(addon, song, PART_INTRO),
+                result.warnings,
+            )
         return result
 
-    options = song_audio_options(addon, song)
+    options = song_audio_options(addon, song, PART_MAIN if has_intro else PART_FULL)
     managed = _managed_audio_path(addon, song)
     managed_ok = _ensure_managed_audio(addon, song, result.warnings)
     original = Path(song.source_file_path)
@@ -1183,6 +1344,26 @@ def _build_song_audio(addon: Addon, song: Song) -> _BuiltAudio:
     result.duration = measure_packed_duration(cached, song, options, result.warnings)
     result.path = cached
     result.key = key
+
+    if has_intro:
+        # **イントロは同じ素材から区間だけ変えて切り出す。** フェードインは
+        # こちら、フェードアウトは本体側（`song_audio_options` を参照）。
+        intro_options = song_audio_options(addon, song, PART_INTRO)
+        try:
+            audio.convert_to_ogg(source, intro_cached, intro_options)
+        except (audio.AudioError, OSError) as err:
+            # **イントロだけ失敗したら曲は落とさない。** イントロが鳴らない
+            # だけで曲は聞けるので、除外するほうが損（契約書 §2 と同じ方針）。
+            intro_cached.unlink(missing_ok=True)
+            result.warnings.append(
+                f"「{song.display_name}」: イントロを作れませんでした（{err}）。"
+                "イントロなしで入れます。"
+            )
+        else:
+            result.intro_path = intro_cached
+            result.intro_duration = measure_packed_duration(
+                intro_cached, song, intro_options, result.warnings
+            )
     return result
 
 
@@ -1283,6 +1464,21 @@ def _stage_song_audio(song: Song, built: _BuiltAudio, stage_rp: Path, warnings: 
         target.unlink(missing_ok=True)
         warnings.append(f"「{song.display_name}」: {err} この曲をスキップしました。")
         return (False, None)
+
+    # イントロは別ファイル（`<slug>_intro.ogg`）。**入れられなければ
+    # `intro_path` を消す** — カタログとサウンドイベントの判断はここを見るので、
+    # 消さないと定義の無い .ogg を指すイベントが残る。
+    if built.intro_path is not None:
+        intro_target = stage_rp / SOUND_DIR / f"{song.slug}{INTRO_SUFFIX}.ogg"
+        try:
+            shutil.copyfile(built.intro_path, intro_target)
+        except OSError as err:
+            intro_target.unlink(missing_ok=True)
+            built.intro_path = None
+            warnings.append(
+                f"「{song.display_name}」: イントロを入れられませんでした（{err}）。"
+                "イントロなしで入れます。"
+            )
     return (True, duration)
 
 
@@ -1338,6 +1534,7 @@ def generate(
         # そのあとで**曲順に**行う（結果が同じ順に並ぶようにするため）。
         included = {}
         durations = {}
+        intro_durations = {}
         songs = [song for category in addon.categories for song in category.songs]
         built_all = build_all_audio(
             db, addon, songs, progress=lambda s: report(f"音声を処理しています: {s.display_name}")
@@ -1353,11 +1550,23 @@ def generate(
             included[song.id] = song
             if measured is not None:
                 durations[song.id] = measured
+            if built.intro_path is not None:
+                # 測れなかったときは指定した区間の長さで代用する。
+                # **書かないという選択はしない** — カタログに
+                # `intro_duration_seconds` が無いイントロはアドオン側が落とす。
+                nominal = song_audio_options(addon, song, PART_INTRO).effective_duration(
+                    song.duration_seconds
+                )
+                intro_durations[song.id] = (
+                    built.intro_duration
+                    if built.intro_duration is not None
+                    else (nominal or 0.0)
+                )
 
         # --- カタログ / サウンド定義 ---
         report("カタログを生成しています")
-        catalog = build_catalog_dict(addon, included, durations)
-        sound_definitions = build_sound_definitions(addon, included)
+        catalog = build_catalog_dict(addon, included, durations, intro_durations)
+        sound_definitions = build_sound_definitions(addon, included, intro_durations)
 
         _write_json(stage_bp / "data" / "bgm_catalog.json", catalog)
         _write_json(stage_rp / "sounds" / "sound_definitions.json", sound_definitions)

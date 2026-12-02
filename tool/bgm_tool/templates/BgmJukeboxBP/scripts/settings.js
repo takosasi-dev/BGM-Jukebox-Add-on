@@ -51,6 +51,9 @@ import {
   DP_PLAYER_LOOP,
   DP_PLAYER_CONDITION,
   DP_PLAYER_PROGRESS,
+  DP_PLAYER_LYRICS,
+  DP_PLAYER_COPY_SOURCE,
+  COPYABLE_JUKEBOX_PREFIXES,
   SENSOR_OFF,
   SENSOR_NEAR,
   SENSOR_AREA,
@@ -420,6 +423,63 @@ export function getProgressEnabled(player) {
 export function setProgressEnabled(player, enabled) {
   player.setDynamicProperty(DP_PLAYER_PROGRESS, enabled ? true : undefined);
   return Boolean(enabled);
+}
+
+// --- 歌詞（字幕） ----------------------------------------------------------------
+//
+// 再生中のバーとまったく同じ持ち方（プレイヤーごと・既定 OFF）。
+// 出す場所も同じアクションバーなので、両方 ON の人には歌詞を優先して出す
+// （歌詞の無い曲・行の無い時間はバーが出る。詳細は playback.js 側）。
+
+export function getLyricsEnabled(player) {
+  return player.getDynamicProperty(DP_PLAYER_LYRICS) === true;
+}
+
+export function setLyricsEnabled(player, enabled) {
+  player.setDynamicProperty(DP_PLAYER_LYRICS, enabled ? true : undefined);
+  return Boolean(enabled);
+}
+
+// --- 台の設定を別の台へ写す ------------------------------------------------------
+//
+// 台を何台も並べると、同じ設定を台数ぶん手で繰り返すことになる。
+// 生成ツール側の「音の設定を他の曲へ配る」と同じ発想で、1 台で詰めて配れるようにする。
+
+/** 覚えている写し元（blockKey 文字列）。覚えていなければ undefined。 */
+export function getCopySource(player) {
+  const value = player.getDynamicProperty(DP_PLAYER_COPY_SOURCE);
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+export function setCopySource(player, key) {
+  player.setDynamicProperty(DP_PLAYER_COPY_SOURCE, key || undefined);
+  return key;
+}
+
+export function clearCopySource(player) {
+  player.setDynamicProperty(DP_PLAYER_COPY_SOURCE, undefined);
+}
+
+/**
+ * 写し元の設定を貼り先へ写す。引数はどちらも blockKey 文字列。
+ *
+ * **写し元に無い設定は貼り先でも消す。** 「写す」と言われて一部だけ残ると、
+ * 2 台の設定が違うままになり、見比べても理由が分からない。
+ * 動的プロパティに undefined を書くと消える（既定値に戻る）ので、それで足りる。
+ *
+ * @returns {number} 実際に変わった項目の数
+ */
+export function copyJukeboxSettings(sourceKey, targetKey) {
+  if (!sourceKey || !targetKey || sourceKey === targetKey) return 0;
+  let changed = 0;
+  for (const prefix of COPYABLE_JUKEBOX_PREFIXES) {
+    const value = world.getDynamicProperty(prefix + sourceKey);
+    const current = world.getDynamicProperty(prefix + targetKey);
+    if (value === current) continue;
+    world.setDynamicProperty(prefix + targetKey, value);
+    changed++;
+  }
+  return changed;
 }
 
 // --- ジングル装置 ----------------------------------------------------------------

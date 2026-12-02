@@ -474,6 +474,106 @@ export const LOOP_CHECK_INTERVAL_TICKS = 20;
 export const SWEEP_INTERVAL_TICKS = 6000;
 export const SWEEP_BUDGET = 64;
 
+// --- 台の設定を別の台へ写す ------------------------------------------------------
+
+/**
+ * 写し元として覚えておく台（blockKey 文字列）。プレイヤーごと。
+ *
+ * **値そのものではなく座標を覚える。** 設定を丸ごと 1 つの動的プロパティに詰めると
+ * 長さの上限に当たるし、覚えたあとに写し元を直したときは新しい値を貼るのが自然。
+ * 写し元が壊されていれば貼るときに気づけるので、そのほうが説明もしやすい。
+ */
+export const DP_PLAYER_COPY_SOURCE = "bgmjb:cpy";
+
+/**
+ * 「設定を写す」で運ぶ記録の一覧。
+ *
+ * **持ち主（ロック）・前回の曲・鳴らしたイベント名・予約待ちは写さない。**
+ * ロックを写せると他人の台を自分のものにできてしまう。残り 3 つは
+ * 「今この台で何が起きているか」であって設定ではないので、写すと
+ * 貼った先が触ってもいない曲を覚えている状態になる。
+ * 名前も写さない（同じ名前の台が並ぶと、一覧で見分けが付かなくなる）。
+ */
+export const COPYABLE_JUKEBOX_PREFIXES = [
+  DP_JUKEBOX_VOLUME_PREFIX,
+  DP_JUKEBOX_LOOP_PREFIX,
+  DP_JUKEBOX_RADIUS_PREFIX,
+  DP_JUKEBOX_REDSTONE_PREFIX,
+  DP_JUKEBOX_REDSTONE_FINISH_PREFIX,
+  DP_JUKEBOX_SENSOR_PREFIX,
+  DP_JUKEBOX_CONDITION_PREFIX,
+  DP_JUKEBOX_PARTICLE_PREFIX,
+  DP_JUKEBOX_GAP_PREFIX,
+  DP_JUKEBOX_LABEL_PREFIX,
+  DP_JUKEBOX_PLAYLIST_PREFIX,
+  DP_JUKEBOX_SONGLIST_PREFIX,
+  DP_JUKEBOX_VOTE_PREFIX,
+];
+
+// --- 鳴っている台の一覧 ----------------------------------------------------------
+
+/**
+ * 一覧に出す台の数の上限。フォームのボタン数には実質の上限があるし、
+ * 20 台も同時に鳴っていれば探している台はその中にある。
+ */
+export const MAX_ACTIVE_LIST = 20;
+
+// --- 範囲をパーティクルで見せる --------------------------------------------------
+//
+// 聞こえる範囲（球）もエリア標の箱も、目に見えないと合わせようがない。
+// 設定を触った直後だけ枠を描いて消す（常時出すとパーティクルで画面が埋まる）。
+
+/**
+ * 枠に使うパーティクル。**実機で出なければ音符に落とす。**
+ * 音符を最初から使わないのは、再生中の音符と見分けが付かなくなるため。
+ * 出せるかどうかは実機でしか分からないので、投げられたら一度きり切り替える。
+ */
+export const RANGE_VIEW_PARTICLE = "minecraft:endrod";
+export const RANGE_VIEW_FALLBACK_PARTICLE = "minecraft:note_particle";
+
+/** 枠を出しておく長さと、描き直す間隔。 */
+export const RANGE_VIEW_TOTAL_TICKS = 60;
+export const RANGE_VIEW_INTERVAL_TICKS = 10;
+
+/**
+ * 1 回に出す点の数の上限と、枠の刻み。
+ *
+ * 64 ブロックの箱の辺を 1 ブロックごとに描くと 700 点を超える。
+ * 上限で間引くので、大きい範囲では粗くなる（形は分かる）。
+ */
+export const RANGE_VIEW_MAX_POINTS = 160;
+export const RANGE_VIEW_RING_POINTS = 24;
+export const RANGE_VIEW_EDGE_STEP = 2;
+
+// --- イントロ→ループ -------------------------------------------------------------
+
+/**
+ * 曲の段。イントロを持つ曲は、まずイントロを鳴らし、鳴り終わってから
+ * ループ部へ移る。**ループの繰り返しはループ部だけ**を掛け直す。
+ */
+export const PHASE_INTRO = "intro";
+export const PHASE_MAIN = "main";
+
+// --- 歌詞（字幕） ----------------------------------------------------------------
+
+/**
+ * 歌詞を出すか。プレイヤーごと・**既定は出さない**（再生中のバーと同じ理由で、
+ * アクションバーは他のアドオンも使う場所）。
+ */
+export const DP_PLAYER_LYRICS = "bgmjb:lyr";
+
+/**
+ * 1 曲に持てる歌詞の行数と 1 行の文字数の上限。
+ * カタログは全部スクリプトに焼き込まれるので、際限なく増やせない。
+ */
+export const MAX_LYRIC_LINES = 200;
+export const MAX_LYRIC_LENGTH = 60;
+
+/**
+ * 1 行を出しておく長さ。次の行の時刻が遠いときに、前の行が延々と残らないように。
+ */
+export const LYRIC_HOLD_SECONDS = 5;
+
 /** ワールド動的プロパティのキーに使うブロック座標の文字列表現。 */
 export function blockKey(dimensionId, location) {
   return `${dimensionId}|${Math.floor(location.x)}|${Math.floor(location.y)}|${Math.floor(

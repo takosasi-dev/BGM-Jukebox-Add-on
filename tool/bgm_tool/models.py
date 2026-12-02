@@ -61,6 +61,19 @@ class Song:
     #: 絞り込み用のタグ（「戦闘」「静か」など）。並びは登録順。
     tags: tuple = ()
 
+    #: イントロの終わり（秒）。**None はイントロ無し。**
+    #:
+    #: 区間の意味は「イントロ = `[edit_start, intro_end)`、
+    #: 本体 = `[intro_end, edit_end)`」。**ここも非破壊**で、生成のたびに
+    #: 同じ素材から .ogg を 2 本切り出す（イントロを 1 回鳴らしたあと
+    #: 本体をループさせるのはアドオン側の仕事）。
+    intro_end: Optional[float] = None
+
+    #: 打ち込んだ歌詞（LRC の文字列そのまま）。カタログへ出すときだけ
+    #: `lyrics.catalog_lines` で秒と行に直す。生のまま持つのは、打刻の
+    #: やり直しや外部の .lrc との行き来が普通の作業だから。
+    lyrics: str = ""
+
     def has_edits(self) -> bool:
         """音源エディタで区間やフェードを付けてあるか。
 
@@ -75,6 +88,25 @@ class Song:
             or self.fade_out > 1e-6
             or bool(self.cuts)
         )
+
+    def has_intro(self) -> bool:
+        """イントロが使える形で入っているか。**妥当性の判定もここに含める。**
+
+        妥当なのは `edit_start < intro_end < (edit_end もしくは duration_seconds)`
+        のときだけ。外れていたら **False**（イントロ無し）に倒す。
+        **例外にはしない** — 元ファイルを短いものへ差し替えると区間の外に
+        出うるし、そこでプロジェクトが開けなくなるのは割に合わない。
+        外れていることは生成時に警告で伝える（`builder._build_song_audio`）。
+        """
+        if self.intro_end is None:
+            return False
+        end = self.edit_end if self.edit_end is not None else self.duration_seconds
+        try:
+            intro_end = float(self.intro_end)
+            limit = float(end)
+        except (TypeError, ValueError):
+            return False
+        return float(self.edit_start or 0.0) + 1e-6 < intro_end < limit - 1e-6
 
     def has_equalizer(self) -> bool:
         return self.equalizer is not None and self.equalizer.is_active()

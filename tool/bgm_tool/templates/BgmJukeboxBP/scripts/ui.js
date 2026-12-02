@@ -4,7 +4,12 @@
 // 「前回の曲」ボタンだけはカテゴリ・曲選択を飛ばして直接再生する（FR-12）。
 
 import { system, world } from "@minecraft/server";
-import { ActionFormData, ModalFormData, FormCancelationReason } from "@minecraft/server-ui";
+import {
+  ActionFormData,
+  ModalFormData,
+  MessageFormData,
+  FormCancelationReason,
+} from "@minecraft/server-ui";
 import {
   BLOCK_ID,
   MODE_JUKEBOX,
@@ -34,6 +39,9 @@ import {
   JINGLE_MAX_RADIUS,
   DP_AREA_LINK_PREFIX,
   DP_BROADCAST_LINK_PREFIX,
+  MAX_ACTIVE_LIST,
+  COPYABLE_JUKEBOX_PREFIXES,
+  blockKey,
   parseBlockKey,
 } from "./constants.js";
 import {
@@ -56,6 +64,9 @@ import {
   skipJukebox,
   listenerCountOf,
   refreshLabel,
+  resolveRange,
+  listActiveJukeboxes,
+  stopAllJukeboxes,
 } from "./playback.js";
 import {
   clampVolume,
@@ -121,6 +132,12 @@ import {
   setJingleTrigger,
   jingleTriggerLabel,
   JINGLE_TRIGGER_CHOICES,
+  getLyricsEnabled,
+  setLyricsEnabled,
+  getCopySource,
+  setCopySource,
+  clearCopySource,
+  copyJukeboxSettings,
 } from "./settings.js";
 import {
   getRemoteLink,
@@ -138,6 +155,7 @@ import {
   resolveFavorites,
 } from "./favorites.js";
 import { castVote, voteTally, castSkipVote, clearSkipVotes } from "./voting.js";
+import { showRange } from "./rangeview.js";
 
 const TITLE = "BGMジュークボックス";
 const REMOTE_TITLE = "BGMリモコン";
@@ -229,6 +247,18 @@ async function showButtons(player, { body, buttons, title = TITLE }) {
  * `playing` は「次の曲へ」を出すかどうか。鳴っていない台に「次の曲へ」は無い。
  * `playCounted` は「よく鳴っている曲」を出すかどうか。一度も鳴っていないワールドでは
  * 中身が空の画面しか開けないので、1 曲でも数えてから出す。
+ *
+ * `activeCount` は今このワールドで鳴っている台の数（ボタンに出す数）。
+ * 出すかどうかは `activeElsewhere`（**この台以外に鳴っている台があるか**）で決める。
+ * 一覧は「ほかの台」を探すための画面なので、鳴っているのが目の前のこの台 1 台だけなら
+ * 出さない（一覧に出るのもこの台だけ・「全部止める」もすぐ上の「停止」と同じになる）。
+ * **「2 台以上」で判定してはいけない** — 目の前の台が鳴っていないときに、
+ * 遠くで鳴りっぱなしの 1 台を探せなくなる。それがこの一覧の主目的なので本末転倒になる。
+ * （リモコンはワールド全体の道具なので 1 台でも出す。`buildRemoteMenuButtons` を参照）
+ * `copy` は設定の写しの行。`{ canRemember, source }`。`source`（写し元の名前か座標）が
+ * あるときだけ「貼る」を出す — **何を貼るのかがボタンに出ていない状態で押させない。**
+ * 「覚える」は `canRemember`（写せる設定を 1 つでも持っている台）のときだけ出す。
+ * 全部既定値の台を覚えて貼っても、貼り先の設定が既定値に戻るだけで写した実感が無い。
  */
 export function buildMainMenuButtons({
   jukeboxLastSong,
@@ -238,6 +268,9 @@ export function buildMainMenuButtons({
   queue,
   playing = false,
   playCounted = false,
+  activeCount = 0,
+  activeElsewhere = false,
+  copy,
 } = {}) {
   const buttons = [
     { id: "play_jukebox", label: "ジュークボックスとして再生" },
@@ -291,6 +324,17 @@ export function buildMainMenuButtons({
   if (playCounted) {
     buttons.push({ id: "playcounts", label: "よく鳴っている曲" });
   }
+  if (activeElsewhere) {
+    buttons.push({ id: "active_list", label: `鳴っている台 §7(${activeCount} 台)` });
+  }
+  if (copy) {
+    if (copy.canRemember) {
+      buttons.push({ id: "copy_remember", label: "この台の設定を覚える" });
+    }
+    if (copy.source) {
+      buttons.push({ id: "copy_paste", label: `覚えた設定を貼る: ${copy.source}` });
+    }
+  }
 
   buttons.push({ id: "settings", label: "音量などの設定" });
   return buttons;
@@ -328,6 +372,310 @@ function announcePlaying(player, song) {
  */
 export function jukeboxLabel(dimensionId, location) {
   return getJukeboxName(dimensionId, location) || formatLinkLabel(dimensionId, location);
+}
+
+// --- 「はい／やめる」の確認 ---------------------------------------------------------
+
+/**
+ * 取り消せない操作の前に挟む確認。
+ *
+ * `MessageFormData` はボタンが 2 つ固定で、`selection` は button1 が 0。
+ * **開けない環境では undefined を返し、呼び出し側は何もしない** — 確認が出ない
+ * ことを「はい」と読み替えると、他人の曲を全部止めてしまう。
+ *
+ * @returns {boolean|undefined} true なら実行してよい
+ */
+async function askConfirm(player, title, body, yesLabel) {
+  let form;
+  try {
+    form = new MessageFormData().title(title).body(body).button1(yesLabel).button2("やめる");
+  } catch (err) {
+    console.warn(`[bgmjb] 確認の画面を組み立てられません: ${err}`);
+    return undefined;
+  }
+  const response = await showForm(player, form);
+  if (!response || response === FORM_FAILED || response.canceled) return undefined;
+  return response.selection === 0;
+}
+
+// --- 聞こえる範囲を枠で見せる -------------------------------------------------------
+
+/**
+ * その台の鳴る範囲を枠で見せる。**範囲を触った直後にだけ呼ぶ。**
+ *
+ * 毎回出すと、範囲を触っていない人にも枠が出る。球なのか箱なのかは
+ * エリア標・拡声器の有無で決まるので、半径ではなく `resolveRange` を通す。
+ */
+function showRangeFor(dimensionId, location) {
+  let dimension;
+  try {
+    dimension = world.getDimension(dimensionId);
+  } catch (err) {
+    return;
+  }
+  if (!dimension) return;
+  try {
+    showRange(dimension, location, resolveRange(dimension, location));
+  } catch (err) {
+    // 枠は演出。出せないことで設定が入らなくなってはいけない。
+    console.warn(`[bgmjb] 範囲の枠を出せません: ${err}`);
+  }
+}
+
+// --- 台の設定を別の台へ写す ---------------------------------------------------------
+
+/**
+ * 覚えている写し元の呼び名。覚えていなければ undefined。
+ *
+ * 記録が読めない形だったときも undefined を返して覚えを消す。読めない文字列を
+ * 抱えたままだと「貼る」を押しても毎回失敗する台がボタンに残り続ける。
+ */
+function copySourceLabel(player) {
+  const key = getCopySource(player);
+  if (!key) return undefined;
+  const parsed = parseBlockKey(key);
+  if (!parsed) {
+    clearCopySource(player);
+    return undefined;
+  }
+  return jukeboxLabel(parsed.dimensionId, parsed.location);
+}
+
+/**
+ * 写せる設定を 1 つでも持っているか。
+ *
+ * 全部既定値の台を「覚える」→「貼る」と、貼り先の設定が既定値に戻るだけで
+ * 何を写したのかが分からない。持っていない台では「覚える」自体を出さない。
+ */
+function hasCopyableSettings(dimensionId, location) {
+  const key = blockKey(dimensionId, location);
+  for (const prefix of COPYABLE_JUKEBOX_PREFIXES) {
+    if (world.getDynamicProperty(prefix + key) !== undefined) return true;
+  }
+  return false;
+}
+
+/** 写らないものの一覧。押した人にその場で伝える（constants.js の一覧が正本）。 */
+const COPY_EXCLUDED_NOTE = "§7名前・持ち主（ロック）・予約待ち・前回の曲は写りません。";
+
+function rememberJukeboxSettings(player, dimensionId, location) {
+  setCopySource(player, blockKey(dimensionId, location));
+  player.sendMessage(
+    `§aこの台の設定を覚えました: §f${jukeboxLabel(dimensionId, location)}\n` +
+      "§7ほかの台のメニューから「覚えた設定を貼る」で写せます。\n" +
+      COPY_EXCLUDED_NOTE
+  );
+}
+
+/**
+ * 覚えた設定を貼る。**貼る前に確認を挟む。**
+ *
+ * 写し元が壊されている場合は貼らずに覚えを消す（座標だけ残しておくと、
+ * 何も無い場所の設定＝全部既定値を写して、貼り先の設定が黙って消える）。
+ */
+async function pasteJukeboxSettings(player, dimension, location) {
+  const key = getCopySource(player);
+  const parsed = key ? parseBlockKey(key) : undefined;
+  if (!parsed) {
+    clearCopySource(player);
+    player.sendMessage("§c覚えた台が見つかりません。§7もう一度「覚える」から始めてください。");
+    return;
+  }
+
+  // 「遠くて読み込まれていない」と「壊された」は分けて伝える（リモコンと同じ言い分け）。
+  const source = resolveLinkedJukebox(parsed);
+  if (!source.block) {
+    if (source.dimension) clearCopySource(player);
+    player.sendMessage(`§c覚えた台が見つかりません。§7${source.error}`);
+    return;
+  }
+
+  const targetKey = blockKey(dimension.id, location);
+  if (targetKey === key) {
+    player.sendMessage("§e覚えた台と同じ台です。写すものがありません。");
+    return;
+  }
+
+  const ok = await askConfirm(
+    player,
+    TITLE,
+    `§f${jukeboxLabel(parsed.dimensionId, parsed.location)}§r の設定を\n` +
+      `§f${jukeboxLabel(dimension.id, location)}§r へ写します。\n` +
+      `${COPY_EXCLUDED_NOTE}\n` +
+      "§7貼り先の今の設定は写し元のものに置き換わります。",
+    "貼る"
+  );
+  if (ok !== true) return;
+
+  // ロックは貼る直前にもう一度見る（確認を出しているあいだに掛かることがある）。
+  if (!canOperateJukebox(dimension.id, location, player)) {
+    const owner = getJukeboxOwner(dimension.id, location);
+    player.sendMessage(
+      `§cこの台は §f${owner ? owner.name : "他の人"}§c がロックしています。写せません。`
+    );
+    return;
+  }
+
+  const changed = copyJukeboxSettings(key, targetKey);
+  if (changed === 0) {
+    player.sendMessage("§7同じ設定でした。変わった項目はありません。");
+    return;
+  }
+  player.sendMessage(
+    `§a${changed} 項目を写しました。§7音量・ループは次に再生する曲から反映されます。`
+  );
+  // 「聞こえる範囲」も写っているので、新しい範囲をその場で見せる。
+  showRangeFor(dimension.id, location);
+}
+
+// --- 鳴っている台の一覧 -------------------------------------------------------------
+
+/** 今鳴っている台の数。ボタンに出す数と、リモコン側の判定に使う。 */
+function activeJukeboxCount() {
+  try {
+    return listActiveJukeboxes().length;
+  } catch (err) {
+    // 一覧が引けないだけ。入口が出ないほうがましで、メニューが開かないのは困る。
+    return 0;
+  }
+}
+
+/**
+ * **この台以外に**鳴っている台があるか。台のメニューに一覧の入口を出すかの判定。
+ *
+ * 数で見ると、目の前の台が鳴っていないときに遠くの 1 台を探せなくなる
+ * （一覧はまさにそれを探すための画面）。逆に「鳴っているのはこの台だけ」のときは
+ * 一覧に出るのもこの台だけなので出さない。
+ */
+function hasActiveElsewhere(dimensionId, location) {
+  try {
+    const self = blockKey(dimensionId, location);
+    return listActiveJukeboxes().some((entry) => entry.key !== self);
+  } catch (err) {
+    return false;
+  }
+}
+
+/**
+ * 鳴っている台の一覧。押した台を止められる。
+ *
+ * 台のメニューからもリモコンからも開くので、帰り先は引数で受け取る。
+ * 自分からの距離を出すのは、同じ名前の台が並んだときに「どれが近いか」でしか
+ * 見分けが付かないため。**ディメンションが違う台は距離を出さない**
+ * （座標の差を距離として出すと、まったく別の場所を近いと言うことになる）。
+ */
+export async function openActiveListMenu(player, catalog, openRoot) {
+  let entries;
+  try {
+    entries = listActiveJukeboxes();
+  } catch (err) {
+    console.warn(`[bgmjb] 鳴っている台の一覧を作れません: ${err}`);
+    player.sendMessage("§c鳴っている台の一覧を作れませんでした。");
+    return;
+  }
+
+  if (entries.length === 0) {
+    await showButtons(player, {
+      body: "今どの台も鳴っていません。",
+      buttons: [{ id: "back", label: "戻る" }],
+    });
+    if (openRoot) await openRoot();
+    return;
+  }
+
+  const shown = entries.slice(0, MAX_ACTIVE_LIST);
+  const buttons = shown.map((entry) => ({
+    id: "stop_one",
+    entry,
+    label:
+      // カタログから引けない曲 id は「消えた曲」なので、id をそのまま出して
+      // どの台のことかだけは分かるようにする（黙って空行にすると押せなくなる）。
+      `${songNameOf(catalog, entry.songId)}\n` +
+      `§7${jukeboxLabel(entry.dimensionId, entry.location)} / ` +
+      `${describeDistance(player, entry)}`,
+  }));
+  buttons.push({ id: "stop_all", label: `全部止める §7(${entries.length} 台)` });
+  buttons.push({ id: "back", label: "戻る" });
+
+  const chosen = await showButtons(player, {
+    body:
+      `鳴っている台: ${entries.length} 台\n` +
+      (entries.length > shown.length
+        ? `§7ここに出せるのは ${MAX_ACTIVE_LIST} 台までです。\n`
+        : "") +
+      "§7押すとその台を止めます。",
+    buttons,
+  });
+  if (!chosen || chosen.id === "back") {
+    if (openRoot) await openRoot();
+    return;
+  }
+
+  if (chosen.id === "stop_one") {
+    const entry = chosen.entry;
+    if (!canOperateJukebox(entry.dimensionId, entry.location, player)) {
+      const owner = getJukeboxOwner(entry.dimensionId, entry.location);
+      player.sendMessage(
+        `§cこの台は §f${owner ? owner.name : "他の人"}§c がロックしています。止められません。`
+      );
+    } else {
+      let dimension;
+      try {
+        dimension = world.getDimension(entry.dimensionId);
+      } catch (err) {
+        dimension = undefined;
+      }
+      if (!dimension) {
+        player.sendMessage("§cその台のディメンションが見つかりません。");
+      } else {
+        stopJukebox(dimension, entry.location);
+        player.sendMessage(
+          `§7止めました: §f${jukeboxLabel(entry.dimensionId, entry.location)}`
+        );
+      }
+    }
+    await openActiveListMenu(player, catalog, openRoot);
+    return;
+  }
+
+  // マルチでは他人が聴いている曲まで止まる。確認を挟む。
+  const ok = await askConfirm(
+    player,
+    TITLE,
+    `鳴っている ${entries.length} 台を全部止めます。\n` +
+      "§e他の人が聴いている曲も止まります。",
+    "全部止める"
+  );
+  if (ok !== true) {
+    await openActiveListMenu(player, catalog, openRoot);
+    return;
+  }
+  const stopped = stopAllJukeboxes();
+  player.sendMessage(`§7${stopped} 台を止めました。`);
+  if (openRoot) await openRoot();
+}
+
+/** 一覧の 1 行に出す曲名。カタログから消えた曲は id をそのまま出す。 */
+function songNameOf(catalog, songId) {
+  const song = catalog ? resolveSong(catalog, songId) : undefined;
+  if (song) return song.displayName;
+  if (songId) return `§7${songId}（この曲は見つかりません）`;
+  return "§7曲が分かりません";
+}
+
+/** 一覧の 1 行に出す距離。ディメンションが違えばその旨。 */
+function describeDistance(player, entry) {
+  const here = player.dimension;
+  if (!here || here.id !== entry.dimensionId) return "§7別のディメンション";
+  if (!player.location) return "§7距離は分かりません";
+  const distance = Math.round(
+    Math.sqrt(
+      Math.pow(entry.location.x + 0.5 - player.location.x, 2) +
+        Math.pow(entry.location.y - player.location.y, 2) +
+        Math.pow(entry.location.z + 0.5 - player.location.z, 2)
+    )
+  );
+  return `${distance} ブロック先`;
 }
 
 /** 音量 0% で鳴らそうとしたときの案内。黙って無音だと壊れて見える。 */
@@ -422,6 +770,13 @@ export async function openMainMenu(player, block, catalog) {
       : undefined,
     playing: isPlaying,
     playCounted: hasPlayCounts(),
+    activeCount: activeJukeboxCount(),
+    activeElsewhere: hasActiveElsewhere(dimension.id, location),
+    // 「貼る」は覚えているときだけ、写し元の呼び名を添えて出す。
+    copy: {
+      canRemember: hasCopyableSettings(dimension.id, location),
+      source: copySourceLabel(player),
+    },
   });
 
   const name = getJukeboxName(dimension.id, location);
@@ -462,6 +817,23 @@ export async function openMainMenu(player, block, catalog) {
       return;
     case "playcounts":
       await openPlayCountMenu(player, catalog, openRoot);
+      return;
+    case "active_list":
+      await openActiveListMenu(player, catalog, openRoot);
+      return;
+    case "copy_remember":
+      rememberJukeboxSettings(player, dimension.id, location);
+      return;
+    case "copy_paste":
+      // ロックされた台へは写さない（メニューと同じ判定。貼る直前にもう一度見る）。
+      if (!canOperateJukebox(dimension.id, location, player)) {
+        const owner = getJukeboxOwner(dimension.id, location);
+        player.sendMessage(
+          `§cこの台は §f${owner ? owner.name : "他の人"}§c がロックしています。写せません。`
+        );
+        return;
+      }
+      await pasteJukeboxSettings(player, dimension, location);
       return;
     case "settings":
       await openSettings(player, { dimension, location, catalog, openRoot });
@@ -683,6 +1055,7 @@ export function buildRemoteMenuButtons({
   soloFavorited = false,
   queue,
   locked = false,
+  activeCount = 0,
 }) {
   const buttons = [];
   // **ロックされた台の行は出さない。** ブロックを右クリックする経路だけ塞いでも、
@@ -731,6 +1104,11 @@ export function buildRemoteMenuButtons({
         ? `お気に入りから外す: ${soloLastSong.displayName}`
         : `お気に入りに追加: ${soloLastSong.displayName}`,
     });
+  }
+  // 「鳴っている台」はリンク先に関係ないワールド全体の話なので、
+  // ロックにも未リンクにも左右されない位置に置く。
+  if (activeCount > 0) {
+    buttons.push({ id: "active_list", label: `鳴っている台 §7(${activeCount} 台)` });
   }
   buttons.push({ id: "settings", label: "音量などの設定" });
   if (link) {
@@ -806,6 +1184,7 @@ export async function openRemoteMenu(player, catalog) {
     queue: linkedActive
       ? { visible: true, length: getQueueSongIds(link.dimensionId, link.location).length }
       : undefined,
+    activeCount: activeJukeboxCount(),
   });
 
   let body;
@@ -901,6 +1280,9 @@ export async function openRemoteMenu(player, catalog) {
       });
       return;
     }
+    case "active_list":
+      await openActiveListMenu(player, catalog, openRoot);
+      return;
     case "switch":
       await openLinkPicker(player, catalog, links);
       return;
@@ -1522,6 +1904,7 @@ export function buildBulkFields(state) {
     myJukeboxVolume = 1,
     usePlaysound = true,
     progress = false,
+    lyrics,
   } = state || {};
 
   const fields = [];
@@ -1644,6 +2027,20 @@ export function buildBulkFields(state) {
     label: "再生中のバーを表示する（自分だけ）",
     value: progress,
   });
+  // 歌詞は再生中のバーとまったく同じ持ち方（自分だけ・既定 OFF・出す場所も同じ）
+  // なので、バーの隣に置く。**`lyrics` を渡さない呼び出しでは行を出さない** —
+  // この配列は `readBulkValues` と 1 本で対応していて、並びを固定して検査している
+  // 経路があるため、既定で 1 行増やすとそこが全部ずれる。画面（openSettings）は
+  // 常に渡すので、押した人には必ず出る。
+  if (lyrics !== undefined) {
+    fields.push({
+      id: "lyrics",
+      kind: "toggle",
+      name: "歌詞を出す",
+      label: "歌詞を出す（自分だけ・バーより優先）",
+      value: Boolean(lyrics),
+    });
+  }
 
   // 画面を移る行。**設定ではない。** `ModalFormData` には送信ボタンしか無いので、
   // 名前の入力やプレイリストの編集といった別画面への入口はここにしか置けない。
@@ -1724,7 +2121,9 @@ function applyBulkChange(player, dimension, location, field, next) {
     case "radius": {
       const applied = setJukeboxRadius(dimension.id, location, next);
       // 決めた広さをその場で見せる（置いてから聴いて確かめる状態を作らない）。
+      // **変わったときしか通らない経路**なので、範囲を触っていない人に枠は出ない。
       previewRadius(dimension, location, applied);
+      showRangeFor(dimension.id, location);
       return `${field.name}: ${applied} ブロック`;
     }
     case "song_gap":
@@ -1761,6 +2160,9 @@ function applyBulkChange(player, dimension, location, field, next) {
       return `${field.name}: ${next ? "playsound" : "/music"}`;
     case "progress":
       setProgressEnabled(player, next);
+      return `${field.name}: ${next ? "ON" : "OFF"}`;
+    case "lyrics":
+      setLyricsEnabled(player, next);
       return `${field.name}: ${next ? "ON" : "OFF"}`;
     default:
       return undefined;
@@ -1866,6 +2268,7 @@ export async function openSettings(
   const owner = hasJukebox ? getJukeboxOwner(dimension.id, location) : undefined;
   const labelOn = hasJukebox ? getLabelEnabled(dimension.id, location) : false;
   const progress = getProgressEnabled(player);
+  const lyrics = getLyricsEnabled(player);
   const soloConditionCount = Object.keys(getSoloConditionSongs(player)).length;
   const playlistLength = hasJukebox ? getPlaylistSongIds(dimension.id, location).length : 0;
   const queueLength = hasJukebox ? getQueueSongIds(dimension.id, location).length : 0;
@@ -1897,6 +2300,7 @@ export async function openSettings(
     "my_jukebox_volume",
     "solo_mode",
     "progress",
+    "lyrics",
   ]);
 
   // 「ほかの設定を開く」の行き先。`ModalFormData` には送信ボタンしか無いので、
@@ -1990,6 +2394,7 @@ export async function openSettings(
     label: `個人BGMの鳴らし方: ${usePlaysound ? "playsound（既定）" : "/music"}`,
   });
   buttons.push({ id: "progress", label: `再生中のバーを表示: ${progress ? "ON" : "§7OFF"}` });
+  buttons.push({ id: "lyrics", label: `歌詞を出す: ${lyrics ? "ON" : "§7OFF"}` });
   buttons.push({
     id: "solo_conditions",
     label: `個人BGMを条件で変える §7(${soloConditionCount} 件)`,
@@ -2029,6 +2434,7 @@ export async function openSettings(
         myJukeboxVolume,
         usePlaysound,
         progress,
+        lyrics,
         openTargets,
       },
     });
@@ -2121,6 +2527,7 @@ export async function openSettings(
       );
       // 決めた直後に円を描いて、どこまで届くのかをその場で見せる。
       previewRadius(dimension, location, next);
+      showRangeFor(dimension.id, location);
     }
     await reopen();
     return;
@@ -2362,6 +2769,30 @@ export async function openSettings(
       setProgressEnabled(player, next);
       player.sendMessage(
         next ? "§a再生中のバーを出すようにしました。" : "§7再生中のバーを出さないようにしました。"
+      );
+    }
+    await reopen();
+    return;
+  }
+
+  if (chosen.id === "lyrics") {
+    const next = await askChoice(
+      player,
+      "歌詞を出す\n" +
+        "§7曲に歌詞が入っていれば、アクションバーに今の行を出します。\n" +
+        "§7再生中のバーと同じ場所なので、両方 ON なら歌詞を先に出します。\n" +
+        "§7歌詞の無い曲・行の無いところではバーに戻ります。\n" +
+        "§7この設定はあなたにだけ効きます。",
+      [
+        { value: false, label: "OFF" },
+        { value: true, label: "ON" },
+      ],
+      lyrics
+    );
+    if (next !== undefined) {
+      setLyricsEnabled(player, next);
+      player.sendMessage(
+        next ? "§a歌詞を出すようにしました。" : "§7歌詞を出さないようにしました。"
       );
     }
     await reopen();
@@ -2698,7 +3129,12 @@ async function openLinkedBlockMenu(player, dimension, location, spec) {
       { id: "back", label: "閉じる" },
     ],
   });
-  if (!chosen || chosen.id !== "unlink") return;
+  if (!chosen || chosen.id !== "unlink") {
+    // 閉じた直後に、繋ぎ先の台が今どこまで鳴るのかを枠で見せる。
+    // **標を何個置いたかは数だけでは分からない** — 箱になっているかは形で確かめる。
+    if (link) showRangeFor(link.dimensionId, link.location);
+    return;
+  }
 
   setBlockLink(spec.prefix, dimension.id, location, undefined);
   player.sendMessage(`§7${spec.noun}のリンクを解除しました。`);

@@ -1,0 +1,33 @@
+{
+  "format_version": "1.20.10",
+  "minecraft:recipe_shaped": {
+    "description": {
+      "identifier": "bgmjb:bgm_selector"
+    },
+    "tags": ["crafting_table"],
+    "pattern": ["PPP", "RCR", "III"],
+    "key": {
+      "P": {
+        "tag": "minecraft:planks"
+      },
+      "R": {
+        "item": "minecraft:redstone"
+      },
+      "C": {
+        "item": "minecraft:comparator"
+      },
+      "I": {
+        "item": "minecraft:iron_ingot"
+      }
+    },
+    "unlock": [
+      {
+        "item": "minecraft:comparator"
+      }
+    ],
+    "result": {
+      "item": "bgmjb:bgm_selector",
+      "count": 1
+    }
+  }
+}

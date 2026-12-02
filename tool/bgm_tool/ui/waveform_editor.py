@@ -59,12 +59,13 @@ OVERVIEW_HEIGHT = 70
 #: 仕切りを動かしても、上下のペインをこれより狭くはしない高さ（px）。
 #:
 #: **ペイン全体の高さ**であってキャンバスの高さではない。上のペインには波形の
-#: ほかに数値欄・カット・無音検出の行が乗っていて、それだけで 300px ほど要る。
-#: 420 にしてあるのは、その上で波形に 120px 残すため。
+#: ほかに数値欄・カット・無音検出・イントロの行が乗っていて、それだけで 330px ほど要る。
+#: 450 にしてあるのは、その上で波形に 120px 残すため
+#: （イントロと歌詞の行を足したぶん 420 から上げた）。
 #:
 #: 足りないときは**イコライザのほうを削る**。切る作業が主役なので、
 #: 波形が 20px では位置の決めようがない。
-MIN_WAVEFORM_PANE = 420
+MIN_WAVEFORM_PANE = 450
 MIN_EQUALIZER_PANE = 260
 
 #: 下段（編集）が**最低これだけは要る**という高さ。
@@ -137,6 +138,23 @@ FINE_NUDGE_SECONDS = 0.01
 START_COLOR = "#4ade80"
 END_COLOR = "#f87171"
 CURSOR_COLOR = "#fde047"
+#: イントロの終わり（3 本目の印）。区間の緑／赤とも再生バーの黄とも被らない色。
+INTRO_COLOR = "#60a5fa"
+
+#: イントロと本体の印を、これ以上近づけさせない幅（秒）。
+#: 区間のハンドル同士に使っている 0.05 秒と同じ。
+MIN_INTRO_MARGIN = 0.05
+
+#: 「イントロ→本体の繋ぎ目を試聴」で前後それぞれ何秒ぶん聞かせるか。
+#: ループの繋ぎ目（`waveform.SEAM_SECONDS`）と同じ長さにしてある。
+INTRO_SEAM_SECONDS = waveform.SEAM_SECONDS
+
+#: 台の「聞こえる範囲」の既定（ブロック）。
+#: `addon/BgmJukeboxBP/scripts/constants.js` の `JUKEBOX_RADIUS` と同じ値。
+DEFAULT_HEAR_RANGE = 16.0
+
+#: 「聞く距離」で選べる値（ブロック）。0 は手元＝減衰なし。
+DISTANCE_CHOICES = (0, 4, 8, 12, 16, 24, 32, 48, 64)
 
 
 def format_time(seconds: float) -> str:
@@ -181,6 +199,15 @@ class WaveformEditor(tk.Toplevel):
         self.end = float(song.edit_end) if song.edit_end is not None else self.duration
         self.fade_in = float(song.fade_in or 0.0)
         self.fade_out = float(song.fade_out or 0.0)
+        #: イントロの終わり（秒）。`None` はイントロ無し。
+        #: 区間と同じ流儀で**3 本目の印**として持つ（保存まで DB は触らない）。
+        self.intro_end = float(song.intro_end) if song.intro_end is not None else None
+        #: 打ち込んだ歌詞（LRC の文字列）。**画面を開いた時点の写し**で、
+        #: 実際の保存は歌詞の画面が `db.set_song_lyrics` で直接行う
+        #: （打ちかけを置いて帰れるようにするため。区間の保存とは切り離す）。
+        self.lyrics_text = str(song.lyrics or "")
+        #: 開いている歌詞の画面。二重に開かせない（片方の保存が消える）。
+        self._lyrics_dialog = None
         #: 途中から取り除く区間。残りは繋ぎ合わせて 1 曲になる。
         self.cuts = [tuple(pair) for pair in (song.cuts or ())]
         #: ドラッグで作った選択範囲（カットの対象）。
@@ -661,6 +688,36 @@ class WaveformEditor(tk.Toplevel):
             row=0, column=3, padx=(6, 0)
         )
 
+        # --- 離れて聞いた音 ---
+        #
+        # 🔴 **Minecraft は距離で音がこもらない。** 低域だけ残る等は起きず、
+        # 距離で変わるのは**音量だけ**。だからフィルタは掛けず、
+        # `gain = max(0, 1 - 距離 / 聞こえる範囲)` で音量を落とすだけにする。
+        # **近似であることは画面に書く**（実機の減衰そのままだと思われると、
+        # 「ここで聞こえたのに実機で聞こえない」の原因を取り違える）。
+        distance_row = ttk.Frame(options_row)
+        distance_row.grid(row=1, column=0, columnspan=5, sticky="w", pady=(6, 0))
+        ttk.Label(distance_row, text="聞く距離").grid(row=0, column=0, sticky="w")
+        self.distance_var = tk.StringVar(value="手元")
+        distance_box = ttk.Combobox(
+            distance_row,
+            textvariable=self.distance_var,
+            state="readonly",
+            width=8,
+            values=[self._distance_label(value) for value in DISTANCE_CHOICES],
+        )
+        distance_box.grid(row=0, column=1, sticky="w", padx=(6, 0))
+        distance_box.bind("<<ComboboxSelected>>", lambda _e: self._on_distance_changed())
+        ttk.Label(distance_row, text="聞こえる範囲").grid(row=0, column=2, sticky="w", padx=(12, 0))
+        self.hear_range_var = tk.StringVar(value=f"{DEFAULT_HEAR_RANGE:g}")
+        hear_range_entry = ttk.Entry(distance_row, textvariable=self.hear_range_var, width=6)
+        hear_range_entry.grid(row=0, column=3, sticky="w", padx=(6, 0))
+        hear_range_entry.bind("<Return>", lambda _e: self._on_distance_changed())
+        hear_range_entry.bind("<FocusOut>", lambda _e: self._on_distance_changed())
+        self.distance_note = ttk.Label(distance_row, text="", foreground="#666")
+        self.distance_note.grid(row=0, column=4, sticky="w", padx=(12, 0))
+        self._refresh_distance_note()
+
         self.playback_note = ttk.Label(options_row, text="", foreground="#666")
         self.playback_note.grid(row=0, column=4, padx=(16, 0))
         if not HAS_WINSOUND:
@@ -753,6 +810,38 @@ class WaveformEditor(tk.Toplevel):
         ttk.Entry(detect, textvariable=self.min_silence_var, width=6).grid(row=0, column=4, padx=(6, 0))
         self.detect_note = ttk.Label(detect, text="", foreground="#666")
         self.detect_note.grid(row=0, column=5, padx=(12, 0))
+
+        # --- イントロ（3 本目の印）と歌詞 ---
+        #
+        # **区間と同じ流儀で扱う。** イントロの終わりは「開始」「終了」と並ぶ
+        # 3 本目の印で、ドラッグでも矢印キー（Tab で対象切替）でも動かせる。
+        # 別の画面へ隔離すると、区間を動かしたときに一緒に見えない。
+        intro = ttk.Frame(root)
+        intro.grid(row=5, column=0, sticky="ew", pady=(8, 0))
+        ttk.Label(intro, text="イントロの終わり").grid(row=0, column=0, sticky="w")
+        self.intro_var = tk.StringVar(value=self._intro_entry_text())
+        intro_entry = ttk.Entry(intro, textvariable=self.intro_var, width=12)
+        intro_entry.grid(row=0, column=1, sticky="w", padx=(6, 0))
+        intro_entry.bind("<Return>", lambda _e: self._apply_intro_entry())
+        intro_entry.bind("<FocusOut>", lambda _e: self._apply_intro_entry())
+        ttk.Button(intro, text="ここに置く", command=self._set_intro_here).grid(
+            row=0, column=2, padx=(6, 0)
+        )
+        ttk.Button(intro, text="イントロを外す", command=self._clear_intro).grid(
+            row=0, column=3, padx=(6, 0)
+        )
+        # **イントロを付けて一番不安になるのがこの繋ぎ目。** 耳でしか判断できず、
+        # これが無いと実機に入るまで分からない（ループの繋ぎ目と同じ事情）。
+        ttk.Button(
+            intro, text="イントロ→本体の繋ぎ目を試聴", command=self._play_intro_seam
+        ).grid(row=0, column=4, padx=(16, 0))
+        # 歌詞はここから。区間と同じ画面に置くのは、打刻が再生位置に乗るため。
+        self.lyrics_button = ttk.Button(intro, text="歌詞…", command=self._open_lyrics)
+        self.lyrics_button.grid(row=0, column=5, padx=(16, 0))
+        self.intro_note = ttk.Label(intro, text="", foreground="#666")
+        self.intro_note.grid(row=1, column=0, columnspan=6, sticky="w", pady=(4, 0))
+        self._refresh_intro_note()
+        self._refresh_lyrics_button()
 
         # --- 音づくり（仕切りの下側。イコライザとエフェクト） ---
         self._build_sound_panel(self.panes)
@@ -1844,7 +1933,7 @@ class WaveformEditor(tk.Toplevel):
         if not self.packed_sound_var.get():
             parts = self.eq.filters() if self.eq.is_active() else []
             parts += self.fx.filters()
-            return ",".join(parts)
+            return ",".join(parts + self._distance_filters())
 
         options = builder.song_audio_options(self.addon, self.song)
         options = replace(
@@ -1860,7 +1949,23 @@ class WaveformEditor(tk.Toplevel):
             trim_silence=False,
         )
         # 切り出しは 22050Hz モノラルで行うので、pan は掛からない前提にする。
-        return options.filter_chain(source_channels=1)
+        # 距離の減衰は**最後**に掛ける（パックへ入る音を作ってから、それを
+        # 遠くで聞いたらどうなるかを見るので、順番が逆だと正規化で戻される）。
+        packed = options.filter_chain(source_channels=1)
+        return ",".join(
+            part for part in [packed] + self._distance_filters() if part
+        )
+
+    def _distance_filters(self) -> list:
+        """距離の減衰。**減衰なしなら 1 つも足さない。**
+
+        足すと切り出しのキャッシュ（`playcache`）の鍵が変わるので、
+        既定（手元）のときに `volume=1` を混ぜると鍵が無駄に変わる。
+        """
+        gain = self._distance_gain()
+        if gain >= 1.0:
+            return []
+        return [f"volume={gain:.4f}"]
 
     # --- スペクトラム -------------------------------------------------------
 
@@ -2279,10 +2384,17 @@ class WaveformEditor(tk.Toplevel):
             fade_x = self._time_to_x(self.end - self.fade_out, width)
             canvas.create_line(fade_x, 0, end_x, height, fill=END_COLOR, dash=(3, 3))
 
-        for name, x, color, label in (
+        handles = [
             ("start", start_x, START_COLOR, "開始"),
             ("end", end_x, END_COLOR, "終了"),
-        ):
+        ]
+        if self.intro_end is not None:
+            # イントロの終わり。**区間と同じ見た目の印**にして、同じように
+            # 掴めることが分かるようにする（色だけ変える）。
+            handles.append(
+                ("intro", self._time_to_x(self.intro_end, width), INTRO_COLOR, "イントロ終")
+            )
+        for name, x, color, label in handles:
             active = name == self._active_handle
             canvas.create_line(x, 0, x, height, fill=color, width=3 if active else 2)
             # 掴める幅を四角で見せる。細い線をぴったり狙わせないため。
@@ -2362,6 +2474,9 @@ class WaveformEditor(tk.Toplevel):
             "start": abs(x - self._time_to_x(self.start, width)),
             "end": abs(x - self._time_to_x(self.end, width)),
         }
+        # イントロの印も同じ流儀で掴める。置いていなければ無い印として扱う。
+        if self.intro_end is not None:
+            distances["intro"] = abs(x - self._time_to_x(self.intro_end, width))
         nearest = min(distances, key=distances.get)
         if distances[nearest] <= self._grab_pixels:
             return nearest
@@ -2390,7 +2505,9 @@ class WaveformEditor(tk.Toplevel):
             # 数ミリ秒なので気づかないが、ズームアウトすると 1px が 0.3 秒に
             # なり、線の近くを掴んだだけで数秒ずれる
             # （「ズームアウトすると開始地点がずれる」の正体がこれ）。
-            handle_time = self.start if target == "start" else self.end
+            handle_time = {"start": self.start, "end": self.end}.get(
+                target, self.intro_end if self.intro_end is not None else self.start
+            )
             self._drag_offset = handle_time - self._x_to_time(event.x, width)
         else:
             # ハンドルから離れた場所は、ドラッグなら範囲選択・クリックなら再生位置。
@@ -2423,6 +2540,13 @@ class WaveformEditor(tk.Toplevel):
             return
 
         seconds = self._clamp(self._x_to_time(event.x, width) + self._drag_offset)
+        if self._drag == "intro":
+            low, high = self._intro_limits()
+            self.intro_end = min(max(seconds, low), high)
+            self.intro_var.set(self._intro_entry_text())
+            self._refresh_intro_note()
+            self._redraw()
+            return
         if self._drag == "start":
             self.start = min(seconds, self.end - 0.05)
         else:
@@ -2489,19 +2613,38 @@ class WaveformEditor(tk.Toplevel):
         """
         return not isinstance(getattr(event, "widget", None), (ttk.Entry, tk.Entry))
 
+    #: 矢印キーで動かせる印。Tab はこの順に回る。
+    HANDLE_LABELS = {"start": "開始", "end": "終了", "intro": "イントロの終わり"}
+
     def _set_active_handle(self, which: str) -> None:
         self._active_handle = which
         if hasattr(self, "handle_label"):
-            label = "開始" if which == "start" else "終了"
+            label = self.HANDLE_LABELS.get(which, "開始")
             self.handle_label.configure(text=f"矢印キーで動かす対象: {label}")
         if hasattr(self, "edit"):
             self._redraw()
 
+    def _handle_order(self) -> list:
+        """Tab で回る順。**イントロは置いてあるときだけ挟む。**
+
+        置いていない曲で空振りの段が挟まると、Tab を 2 回押さないと
+        終了位置へ行けなくなる（イントロを使うのは一部の曲だけ）。
+        """
+        order = ["start", "end"]
+        if self.intro_end is not None:
+            order.append("intro")
+        return order
+
     def _on_tab(self, event):
-        """Tab で開始/終了ハンドルを切り替える。"""
+        """Tab で動かす印を切り替える（開始 → 終了 → イントロ → 開始）。"""
         if not self._keys_are_for_canvas(event):
             return None
-        self._set_active_handle("end" if self._active_handle == "start" else "start")
+        order = self._handle_order()
+        try:
+            index = order.index(self._active_handle)
+        except ValueError:
+            index = -1
+        self._set_active_handle(order[(index + 1) % len(order)])
         self._redraw()
         return "break"
 
@@ -2519,6 +2662,16 @@ class WaveformEditor(tk.Toplevel):
         fine = bool(getattr(event, "state", 0) & 0x0001)
         step = self._nudge_step(fine) * direction
 
+        if self._active_handle == "intro":
+            if self.intro_end is None:
+                return "break"
+            low, high = self._intro_limits()
+            self.intro_end = min(max(self.intro_end + step, low), high)
+            self.intro_var.set(self._intro_entry_text())
+            self._refresh_intro_note()
+            self._ensure_handle_visible()
+            self._redraw()
+            return "break"
         if self._active_handle == "start":
             self.start = self._clamp(min(self.start + step, self.end - 0.05))
         else:
@@ -2534,7 +2687,11 @@ class WaveformEditor(tk.Toplevel):
 
         見えない場所で値だけ動くと、何をしているか分からなくなる。
         """
-        target = self.start if self._active_handle == "start" else self.end
+        target = {
+            "start": self.start,
+            "end": self.end,
+            "intro": self.intro_end if self.intro_end is not None else self.start,
+        }.get(self._active_handle, self.start)
         span = self._view_span()
         if self.view_start <= target <= self.view_end:
             return
@@ -2577,6 +2734,9 @@ class WaveformEditor(tk.Toplevel):
     # --- 数値欄 -------------------------------------------------------------
 
     def _sync_entries(self) -> None:
+        # 区間が動いたぶんイントロの印を収め直す（ここを通せば、ドラッグでも
+        # 矢印キーでも数値欄でも取りこぼさない）。
+        self._clamp_intro()
         self.start_var.set(format_time(self.start))
         self.end_var.set(format_time(self.end))
         self.fade_in_var.set(f"{self.fade_in:.1f}")
@@ -2699,6 +2859,317 @@ class WaveformEditor(tk.Toplevel):
 
     def _update_volume_label(self) -> None:
         self.volume_label.configure(text=f"{self.volume_var.get() * 100:.0f}%")
+
+    # --- イントロ -----------------------------------------------------------
+
+    def _intro_entry_text(self) -> str:
+        return format_time(self.intro_end) if self.intro_end is not None else ""
+
+    def _intro_limits(self) -> tuple:
+        """イントロの終わりを置ける範囲 `(下限, 上限)`。
+
+        妥当なのは `edit_start < intro_end < edit_end` のあいだだけ
+        （`models.Song.has_intro` と `db.set_song_intro` が同じ判定をしている）。
+        印が重なると掴めないので、区間のハンドル同士と同じだけ間を空ける。
+        """
+        return (self.start + MIN_INTRO_MARGIN, self.end - MIN_INTRO_MARGIN)
+
+    def _intro_is_valid(self) -> bool:
+        if self.intro_end is None:
+            return False
+        low, high = self._intro_limits()
+        return low - 1e-9 <= self.intro_end <= high + 1e-9
+
+    def _refuse_intro(self, reason: str) -> None:
+        """**画面で断る。** 例外を素通しさせず、なぜ置けないかをその場に出す。"""
+        self.intro_note.configure(text=reason, foreground="#b91c1c")
+        self.intro_var.set(self._intro_entry_text())
+
+    def _refresh_intro_note(self) -> None:
+        if self.intro_end is None:
+            text = (
+                "イントロ無し（曲は 1 本で鳴ります）。"
+                "置くと、イントロを鳴らし終えてから本体をループします"
+            )
+        else:
+            main = max(0.0, self.end - self.intro_end)
+            text = (
+                f"イントロ {format_time(max(0.0, self.intro_end - self.start))}"
+                f" → 本体 {format_time(main)}（本体だけがループします）"
+            )
+        self.intro_note.configure(text=text, foreground="#666")
+
+    def _set_intro_end(self, seconds: Optional[float]) -> bool:
+        """イントロの終わりを置く。置けたら True。**置けない理由は画面に出す。**"""
+        if seconds is None:
+            self._push_undo()
+            self.intro_end = None
+            self.intro_var.set("")
+            self._refresh_intro_note()
+            self._redraw()
+            return True
+        low, high = self._intro_limits()
+        if high <= low:
+            self._refuse_intro(
+                "使う区間が短すぎて、イントロの切れ目を置けません。"
+            )
+            return False
+        seconds = float(seconds)
+        if seconds < low:
+            self._refuse_intro(
+                f"イントロの終わりは開始位置（{format_time(self.start)}）より"
+                "後ろにしてください。"
+            )
+            return False
+        if seconds > high:
+            self._refuse_intro(
+                f"イントロの終わりは終了位置（{format_time(self.end)}）より"
+                "手前にしてください。"
+            )
+            return False
+        self._push_undo()
+        self.intro_end = seconds
+        self.intro_var.set(self._intro_entry_text())
+        self._set_active_handle("intro")
+        self._refresh_intro_note()
+        self._redraw()
+        return True
+
+    def _apply_intro_entry(self) -> None:
+        """数値欄からイントロの印へ。空なら「イントロ無し」。"""
+        text = (self.intro_var.get() or "").strip()
+        if not text:
+            if self.intro_end is not None:
+                self._set_intro_end(None)
+            return
+        try:
+            seconds = parse_time(text)
+        except ValueError as err:
+            self._refuse_intro(str(err))
+            return
+        if self.intro_end is not None and abs(seconds - self.intro_end) < 1e-6:
+            return
+        self._set_intro_end(seconds)
+
+    def _set_intro_here(self) -> None:
+        """再生バーの位置をイントロの終わりにする。"""
+        self._set_intro_end(self._cursor_time)
+
+    def _clear_intro(self) -> None:
+        if self.intro_end is None:
+            self._refresh_intro_note()
+            return
+        self._set_intro_end(None)
+        if self._active_handle == "intro":
+            self._set_active_handle("start")
+
+    def _clamp_intro(self) -> None:
+        """区間を動かしたとき、イントロの印を中に収め直す。
+
+        **落とさずに詰める。** 開始位置を行き過ぎて戻しただけでイントロが
+        消えると、置き直させることになる。収まる幅が無くなったときだけ外す
+        （そのままだと保存が `db.set_song_intro` に弾かれる）。
+        """
+        if self.intro_end is not None:
+            low, high = self._intro_limits()
+            if high <= low:
+                self.intro_end = None
+            else:
+                self.intro_end = min(max(self.intro_end, low), high)
+        # 印が無くなった場合も含めて、いつでも画面と一致させる
+        # （`_undo` から戻ってきたときもここを通る）。
+        if hasattr(self, "intro_var"):
+            self.intro_var.set(self._intro_entry_text())
+            self._refresh_intro_note()
+
+    def _play_intro_seam(self) -> None:
+        """イントロ→本体の繋ぎ目を鳴らす（イントロの終わり → 本体の頭）。
+
+        **ループの繋ぎ目（`_play_loop_seam`）と同じ作り**にしてある。
+        ワーカーで WAV を用意して `seam` と同じ道でキューへ返し、
+        カーソルは動かさずに注記だけ出す。
+
+        違うのは切り出し方だけ。イントロと本体は**元の音では続きの音**で、
+        フェードインはイントロ側・フェードアウトは本体側へ割り振ってあるので
+        （`builder.song_audio_options`）繋ぎ目には何も掛からない。
+        だから 2 区間を繋ぐ必要がなく、印をまたいでそのまま切り出せば
+        パックの 2 本を続けて鳴らしたのと同じ音になる。
+        **実機と違うのは切り替わる瞬間の間合いだけ**（そこは画面では作れない）。
+        """
+        if not HAS_WINSOUND:
+            messagebox.showinfo(
+                "再生できません",
+                "この環境では音を鳴らせません（Windows 以外）。",
+                parent=self,
+            )
+            return
+        if not self._intro_is_valid():
+            messagebox.showinfo(
+                "イントロがありません",
+                "先に「ここに置く」でイントロの終わりを決めてください。",
+                parent=self,
+            )
+            return
+        self._stop_playback()
+
+        intro_end = float(self.intro_end)
+        span = max(
+            0.05,
+            min(
+                INTRO_SEAM_SECONDS,
+                intro_end - self.start,
+                self.end - intro_end,
+            ),
+        )
+        target = paths.editor_temp_dir() / f"{self.addon.slug}_{self.song.slug}_intro_seam.wav"
+        self.playback_note.configure(text="イントロの繋ぎ目を作っています…")
+        queue_ = self._queue
+        source = self.source
+        chain = self._playback_filter_chain()
+
+        def worker() -> None:
+            try:
+                waveform.extract_wav(
+                    source,
+                    target,
+                    start=max(0.0, intro_end - span),
+                    duration=span * 2,
+                    filter_chain=chain,
+                )
+            except (waveform.WaveformError, audio.AudioError, OSError) as err:
+                queue_.put(("play_error", str(err)))
+                return
+            queue_.put(("intro_seam", (target, span)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _start_intro_seam_playback(self, payload) -> None:
+        path, span = payload
+        self._start_seam_playback(
+            path,
+            note=(
+                f"イントロの繋ぎ目を試聴中（イントロの終わり {span:.1f} 秒 → "
+                f"本体の頭 {span:.1f} 秒。実機との違いは切り替わる瞬間の間合いだけ）"
+            ),
+            seconds=span * 2,
+        )
+
+    # --- 歌詞 ---------------------------------------------------------------
+
+    def _lyric_position(self) -> Optional[float]:
+        """歌詞に打刻する時刻（**本体が鳴り始めてからの秒**）。
+
+        アドオンが歌詞を出すのは本体の段だけで、経過秒は本体が鳴り始めた
+        ところから数える（イントロ中は歌詞を出さない）。だから基準は
+        イントロがあれば `intro_end`、無ければ開始位置になる。
+        カットと速さのぶんも引く／掛ける — ここを素の秒で渡すと、
+        カットした曲では歌詞が丸ごとずれる。
+
+        本体より手前を指しているときは `None`（打てる時刻が無い）。
+        """
+        base = float(self.intro_end) if self._intro_is_valid() else self.start
+        cursor = self._cursor_time
+        if cursor < base - 1e-6:
+            return None
+        kept = (cursor - base) - sum(
+            max(0.0, min(cursor, b) - max(base, a)) for a, b in self.cuts
+        )
+        return max(0.0, kept * self.fx.duration_scale())
+
+    def _refresh_lyrics_button(self) -> None:
+        """歌詞が入っているかをボタンで分かるようにする（開かないと分からないと困る）。"""
+        mark = " ●" if self.lyrics_text.strip() else ""
+        self.lyrics_button.configure(text=f"歌詞…{mark}")
+
+    def _open_lyrics(self) -> None:
+        """歌詞の打ち込み画面を開く。
+
+        **他の窓を掴まない（`grab_set` しない）。** 打刻は鳴らしている音を
+        聞きながらやるもので、再生を触れなくなると使えない。
+        代わりに**二重には開かせない**（片方の保存がもう片方に消される）。
+        """
+        from . import lyrics_dialog
+
+        if self._lyrics_dialog is not None:
+            try:
+                if self._lyrics_dialog.winfo_exists():
+                    self._lyrics_dialog.deiconify()
+                    self._lyrics_dialog.lift()
+                    self._lyrics_dialog.focus_set()
+                    return
+            except tk.TclError:  # pragma: no cover - 既に壊れている場合
+                pass
+            self._lyrics_dialog = None
+        self._lyrics_dialog = lyrics_dialog.open_lyrics(
+            self,
+            self.db,
+            # **開き直したときに前の保存が見えるように。** `self.song` は
+            # 画面を開いたときの写しなので、歌詞だけ今の値に差し替えて渡す。
+            replace(self.song, lyrics=self.lyrics_text),
+            position_provider=self._lyric_position,
+            on_saved=self._on_lyrics_saved,
+        )
+
+    def _on_lyrics_saved(self, text: str) -> None:
+        self.lyrics_text = str(text or "")
+        self._refresh_lyrics_button()
+
+    # --- 離れて聞いた音 -----------------------------------------------------
+
+    @staticmethod
+    def _distance_label(blocks: float) -> str:
+        return "手元" if not blocks else f"{blocks:g} ブロック"
+
+    def _distance_blocks(self) -> float:
+        """選ばれている距離（ブロック）。「手元」は 0。"""
+        text = (self.distance_var.get() or "").strip()
+        if not text or text == "手元":
+            return 0.0
+        try:
+            return max(0.0, float(text.split()[0]))
+        except ValueError:  # pragma: no cover - 読み取り専用の一覧なので来ない
+            return 0.0
+
+    def _hear_range(self) -> float:
+        try:
+            value = float((self.hear_range_var.get() or "").strip())
+        except ValueError:
+            return DEFAULT_HEAR_RANGE
+        return value if value > 0 else DEFAULT_HEAR_RANGE
+
+    def _distance_gain(self) -> float:
+        """距離で落ちる音量。**近似**（`1 - 距離 / 聞こえる範囲`）。
+
+        🔴 **Minecraft は距離で音がこもらない。** 低域だけ残るような変化は
+        起きず、距離で変わるのは音量だけ。だからフィルタは掛けない。
+        """
+        blocks = self._distance_blocks()
+        if blocks <= 0:
+            return 1.0
+        return max(0.0, 1.0 - blocks / self._hear_range())
+
+    def _refresh_distance_note(self) -> None:
+        blocks = self._distance_blocks()
+        if blocks <= 0:
+            self.distance_note.configure(
+                text="手元で聞いています（減衰なし）", foreground="#666"
+            )
+            return
+        gain = self._distance_gain()
+        if gain <= 0:
+            self.distance_note.configure(
+                text=f"聞こえる範囲（{self._hear_range():g} ブロック）の外なので聞こえません",
+                foreground="#b91c1c",
+            )
+            return
+        self.distance_note.configure(
+            text=f"音量 {gain * 100:.0f}%（近似。実機の減衰そのままではありません）",
+            foreground="#666",
+        )
+
+    def _on_distance_changed(self) -> None:
+        self._refresh_distance_note()
+        self._schedule_eq_restart()
 
     # --- 再生 ---------------------------------------------------------------
 
@@ -3313,22 +3784,30 @@ class WaveformEditor(tk.Toplevel):
             text=f"終了位置を {best.end:.2f} 秒へ動かしました（一致度 {best.percent}%）"
         )
 
-    def _start_seam_playback(self, path: Path) -> None:
+    def _start_seam_playback(
+        self, path: Path, note: str = "", seconds: float = 0.0
+    ) -> None:
+        """繋ぎ目の WAV を鳴らす。ループの繋ぎ目とイントロの繋ぎ目で共用する。
+
+        `note` と `seconds` を渡さなければループの繋ぎ目（終わり → 頭）として
+        自分で長さを測る。
+        """
         try:
             self._player.open(path)
             self._player.play(0)
         except player.PlayerError as err:
             self.playback_note.configure(text=f"再生できません: {err}")
             return
-        (_tail_start, tail_len), (_head_start, head_len) = waveform.loop_seam_segments(
-            self.start, self.end
-        )
-        self.playback_note.configure(
-            text=f"繋ぎ目を試聴中（終わり {tail_len:.1f} 秒 → 頭 {head_len:.1f} 秒）"
-        )
+        if not note:
+            (_tail_start, tail_len), (_head_start, head_len) = waveform.loop_seam_segments(
+                self.start, self.end
+            )
+            note = f"繋ぎ目を試聴中（終わり {tail_len:.1f} 秒 → 頭 {head_len:.1f} 秒）"
+            seconds = tail_len + head_len
+        self.playback_note.configure(text=note)
         # 鳴り終わったら表示を戻す。カーソルは動かさないので after 1 本で足りる。
         self._cursor_after_id = self.after(
-            int((tail_len + head_len) * 1000) + 200, self._on_seam_finished
+            int(seconds * 1000) + 200, self._on_seam_finished
         )
 
     def _on_seam_finished(self) -> None:
@@ -3413,16 +3892,20 @@ class WaveformEditor(tk.Toplevel):
     # --- 保存 ---------------------------------------------------------------
 
     def _clear_edits(self) -> None:
-        """区間・フェード・カット・イコライザをまとめて元に戻す。
+        """区間・フェード・カット・イコライザ・イントロをまとめて元に戻す。
 
         タブが分かれていても「編集を解除」は 1 つ。片方だけ残ると
         「解除したのに音が違う」になる（エフェクトも一緒に外す）。
+
+        **イントロも外す。** 残すと、区間を戻したのに .ogg が 2 本のままで、
+        「解除したのに鳴り方が違う」になる（Ctrl+Z で戻せる）。
         """
         self._push_undo()
         self.start = 0.0
         self.end = self.duration
         self.fade_in = 0.0
         self.fade_out = 0.0
+        self.intro_end = None
         self.cuts = []
         self.selection = None
         self.eq = equalizer.Equalizer()
@@ -3453,6 +3936,14 @@ class WaveformEditor(tk.Toplevel):
                 volume=float(self.volume_var.get()),
                 cuts=self.cuts,
             )
+        except ValueError as err:
+            messagebox.showerror("保存できません", str(err), parent=self)
+            return False
+        # **イントロは区間を保存したあとに。** `db.set_song_intro` は DB の
+        # `edit_start` / `edit_end` と突き合わせるので、先に入れると 1 つ前の
+        # 区間で検査されて、いま画面で見えている位置が弾かれる。
+        try:
+            self.db.set_song_intro(self.song.id, self.intro_end)
         except ValueError as err:
             messagebox.showerror("保存できません", str(err), parent=self)
             return False
@@ -3761,6 +4252,7 @@ class WaveformEditor(tk.Toplevel):
             "eq": self.eq,
             "fx": self.fx,
             "volume": float(self.volume_var.get()),
+            "intro_end": self.intro_end,
         }
 
     def _push_undo(self) -> None:
@@ -3778,8 +4270,9 @@ class WaveformEditor(tk.Toplevel):
         self.fade_out = state["fade_out"]
         self.cuts = list(state["cuts"])
         self.eq = state["eq"]
-        # 古い履歴（エフェクトを入れる前に積んだもの）でも落ちないようにする。
+        # 古い履歴（エフェクトやイントロを入れる前に積んだもの）でも落ちないようにする。
         self.fx = state.get("fx", self.fx)
+        self.intro_end = state.get("intro_end", self.intro_end)
         self.selection = None
         self.volume_var.set(state["volume"])
         self._update_volume_label()
@@ -3822,6 +4315,8 @@ class WaveformEditor(tk.Toplevel):
                     self._on_window_ready(*payload)
                 elif kind == "seam":
                     self._start_seam_playback(payload)
+                elif kind == "intro_seam":
+                    self._start_intro_seam_playback(payload)
                 elif kind == "seam_search":
                     self._on_seam_found(payload)
                 elif kind == "seam_search_error":
@@ -3890,6 +4385,18 @@ class WaveformEditor(tk.Toplevel):
         ):
             self._cancel_after(attribute)
         self._analyzer_reader.close()
+        # 歌詞の窓も畳む。**残すと、親の消えた窓が一人で立っている**ことになり、
+        # そこで保存しても誰も印（歌詞…●）を直せない。
+        if self._lyrics_dialog is not None:
+            dialog, self._lyrics_dialog = self._lyrics_dialog, None
+            try:
+                # **打ちかけを捨てない。** 歌詞は中身を弾かない設計なので
+                # （`db.set_song_lyrics`）、そのまま置いて帰れる。
+                if dialog.winfo_exists() and dialog.current_text() != dialog._saved_text:
+                    dialog._save()
+                dialog.destroy()
+            except tk.TclError:  # pragma: no cover
+                pass
         # 別窓は親と一緒に壊れるが、**閉じた印を書かせない**（次に開いたときも
         # 出したいので、`analyzer_open` はそのまま残す）。
         if self._analyzer_window is not None:
