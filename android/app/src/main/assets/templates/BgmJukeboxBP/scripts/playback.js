@@ -39,6 +39,7 @@ import {
   ENTITY_LABEL_ID,
   DP_AREA_LINK_PREFIX,
   DP_BROADCAST_LINK_PREFIX,
+  DP_MUTE_LINK_PREFIX,
   PHASE_INTRO,
   PHASE_MAIN,
   LYRIC_HOLD_SECONDS,
@@ -82,6 +83,7 @@ import {
   getJingleRadius,
   getJukeboxName,
 } from "./settings.js";
+import { pushHistory } from "./favorites.js";
 
 /**
  * カタログの参照。プレイリスト（自分で組んだ曲順）を曲の実体に直すのに使う。
@@ -272,14 +274,53 @@ export function playerConditionSongFor(player) {
   return catalogRef.songsById.get(assigned[condition]);
 }
 
-/** このブロックで次に流すべき曲の並び。custom 系ならプレイリストを見る。 */
-export function playlistFor(dimensionId, location, mode, fallback) {
-  if (!usesCustomPlaylist(mode)) return fallback;
-  if (!catalogRef) return fallback;
-  const resolved = resolvePlaylist(catalogRef, getPlaylistSongIds(dimensionId, location));
-  // 空なら従来どおりに倒す。プレイリストを組まずにモードだけ変えた人が
-  // 「鳴らして戻ってこない」状態にならないようにする。
-  return resolved.length > 0 ? resolved : fallback;
+/** そのカテゴリに入っている曲。カタログが無い・カテゴリが消えたなら undefined。 */
+function categorySongsOf(categoryId) {
+  if (!catalogRef || !Array.isArray(catalogRef.categories)) return undefined;
+  if (typeof categoryId !== "string" || categoryId.length === 0) return undefined;
+  for (const category of catalogRef.categories) {
+    if (category && category.id === categoryId) return category.songs;
+  }
+  return undefined;
+}
+
+/**
+ * このブロックで次に流すべき曲の並び。
+ *
+ *   custom 系          … 台に組んだプレイリスト（曲 id の並び）を曲の実体に直す
+ *   sequence / shuffle … **今かかっている曲が入っているカテゴリ**をカタログから引く
+ *
+ * 🔴 **カテゴリは曲そのものが知っている（`song.categoryId`）。** だから連続再生の
+ * 対象を別に覚えておく必要がない。鳴らし始めた時点の曲一覧を持ち回っていた頃は
+ * ワールドを読み込み直すと連続再生が単曲に戻っていたが（`active` はメモリ上だけ、
+ * レッドストーンや感知の経路は曲一覧を渡してこない）、曲から引けばその穴が閉じる。
+ * **座標ごとにカテゴリ id を保存する手もあるが、記録を増やさずに済むほうを採った**
+ * （保存するとパックを差し替えたときに宙に浮く id が残る）。
+ *
+ * `fallback`（呼び出し側が渡した曲一覧）に倒すのは、カタログが差し込まれていない・
+ * カテゴリが消えたときだけ。そこも空なら `pickNextSong` が何も返さず単曲に倒れる。
+ */
+export function playlistFor(dimensionId, location, mode, fallback, song) {
+  if (usesCustomPlaylist(mode)) {
+    if (!catalogRef) return fallback;
+    const resolved = resolvePlaylist(catalogRef, getPlaylistSongIds(dimensionId, location));
+    // 空なら従来どおりに倒す。プレイリストを組まずにモードだけ変えた人が
+    // 「鳴らして戻ってこない」状態にならないようにする。
+    return resolved.length > 0 ? resolved : fallback;
+  }
+  if (mode === PLAYLIST_SEQUENCE || mode === PLAYLIST_SHUFFLE) {
+    // **渡された曲一覧（曲を選んだときのカテゴリ）が先。**
+    // 別のカテゴリの曲を予約で 1 曲挟んだだけで、以後の連続再生がそちらへ
+    // 移ってしまわないようにする。README の予約の節が
+    // 「予約を使い切ったら、それまでどおりの連続再生に戻る」と約束している。
+    if (fallback && fallback.length > 0) return fallback;
+    // 一覧が無いのは**ワールドを読み込み直した直後**（写しはメモリ上にしか無い）。
+    // そのときだけ、今かかっている曲の所属カテゴリから引き直す。
+    // これが無いと、入り直すたびに単曲へ戻って選び直しになる。
+    const songs = categorySongsOf(song ? song.categoryId : undefined);
+    if (songs && songs.length > 0) return songs;
+  }
+  return fallback;
 }
 
 // --- コマンド組み立て（純関数） --------------------------------------------
@@ -528,16 +569,48 @@ function cancelTimer(key) {
  * そこで「一度でも範囲内にいた人」を覚えておき、その人には `@s` で個別に止める。
  *
  * `getPlayers` が使えない環境では黙って諦める（従来どおり半径での停止だけになる）。
+ *
+ * **一度黙らせた人（`entry.muted`）は戻さない。** この曲のあいだ二度と鳴らないので、
+ * 聞き手として数えるとバーや歌詞が出てスキップ投票の母数にも入ってしまう。
  */
-function collectListeners(dimension, sources, range, listeners, fallbackEvent) {
-  if (!listeners) return;
-  const targets = collectTargets(dimension, sources, range);
+function collectListeners(dimension, entry) {
+  if (!entry.listeners) return;
+  const targets = collectTargets(dimension, entry.sources, entry.range, entry.muteBox);
   if (!targets) return; // 取れないだけなら停止の精度が落ちるだけで、鳴らす側には影響しない。
   for (const player of targets.keys()) {
+    if (entry.muted && entry.muted.has(player)) continue;
     // 鳴らし始めに撃った人は、そのとき渡したイベント名がすでに入っている。
     // 途中から範囲に入ってきた人には音が届いていないが、記録しておいても
     // 止めるときに空撃ちになるだけで害は無い（一括で撃つ経路の保険にもなる）。
-    if (!listeners.has(player)) listeners.set(player, fallbackEvent);
+    if (!entry.listeners.has(player)) entry.listeners.set(player, entry.soundEvent);
+  }
+}
+
+/**
+ * 箱の中へ入ってきた人を黙らせる。**止めるのは「その人に `@s` で」しかない**
+ * （`/playsound` は撃ったら最後まで鳴り、位置を指定して止められない）ので、
+ * 停止は `stopForListeners` の経路をそのまま通す。
+ *
+ * 🔴 **箱が変わるので、毎回引き直す。** 鳴らし始めた時点の写しを使い続けると、
+ * 壊した標の箱が残る（2026-09-21 にスピーカーで実際に踏んだ形）。
+ *
+ * 止めた人は覚えておき、聞き手から外す。**同じ人に毎秒撃たない**ためと、
+ * 出ても鳴り直さない以上その人はもう聞き手ではないため。
+ */
+function silenceInsideMuteBox(dimension, location, entry) {
+  entry.muteBox = resolveMuteBox(dimension, location);
+  if (!entry.muteBox || !entry.listeners) return;
+
+  const leaving = new Map();
+  for (const [player, soundEvent] of entry.listeners) {
+    if (isMuted(player, entry.muteBox)) leaving.set(player, soundEvent);
+  }
+  if (leaving.size === 0) return;
+
+  stopForListeners(leaving, entry.soundEvent);
+  for (const player of leaving.keys()) {
+    entry.muted.add(player);
+    entry.listeners.delete(player);
   }
 }
 
@@ -644,6 +717,55 @@ export function resolveRange(dimension, location) {
   return { kind: "sphere", radius: getJukeboxRadius(dimension.id, location) };
 }
 
+// --- 鳴らない範囲（消音標） --------------------------------------------------------
+//
+// エリア標の補集合。**鳴る範囲（`resolveRange`）とは別に持つ。** 一方は
+// 「どこまで届くか」、もう一方は「どこで黙るか」で、強いほうが勝つ仕組みも共有しない。
+// 記録も別の接頭辞一覧（`MUTE_BLOCK_KEY_PREFIXES`）で持っている。
+//
+// ⚠ **箱に入った人の音は止まるが、出ても鳴り直さない。** `/playsound` は途中から
+// 鳴らせないので、鳴らし直すとその人の曲だけ頭に戻って他の人とずれる。
+// 次の曲の切れ目で自然に戻る（2026-09-21 のスピーカー破壊と同じ割り切り）。
+
+/**
+ * この台に繋がっている消音標が作る直方体。**2 個未満なら箱にならないので undefined**
+ * （エリア標が 1 個だと球に倒れるのと同じ流儀で、黙って無視する）。
+ *
+ * 記録が読めない環境でも undefined に倒す。**消音できないより、鳴らないほうが害が大きい。**
+ */
+export function resolveMuteBox(dimension, location) {
+  let markers;
+  try {
+    // 別ディメンションの標は座標が同じでも別の場所。箱に混ぜない。
+    markers = listLinkedTo(DP_MUTE_LINK_PREFIX, blockKey(dimension.id, location)).filter(
+      (marker) => marker.dimensionId === dimension.id
+    );
+  } catch (err) {
+    return undefined;
+  }
+  if (markers.length < 2) return undefined;
+  return boxOf(markers.map((marker) => blockCenter(marker.location)));
+}
+
+/** その人が消音の箱の中に居るか。位置が読めない人は「外」に倒す（勝手に黙らせない）。 */
+function isMuted(player, muteBox) {
+  if (!muteBox) return false;
+  try {
+    return isInsideBox(player.location, muteBox);
+  } catch (err) {
+    return false;
+  }
+}
+
+/** 消音の箱の中に居る人を対象から外す。 */
+function dropMuted(targets, muteBox) {
+  if (!muteBox) return targets;
+  for (const player of [...targets.keys()]) {
+    if (isMuted(player, muteBox)) targets.delete(player);
+  }
+  return targets;
+}
+
 /**
  * その台の音を出す地点すべて。本体と、繋がっているスピーカー。
  *
@@ -717,6 +839,30 @@ function dropRemovedSpeakers(dimension, location, entry) {
   }
 }
 
+/**
+ * 鳴る範囲を引き直す。
+ *
+ * `entry.range` と `entry.radius` は**鳴らし始めた時点の写し**なので、鳴っている最中に
+ * エリア標や拡声器を壊しても古い箱のまま残る（`dropRemovedSpeakers` と同じ形の問題）。
+ * 標を 1 個まで壊せば球へ、繋ぎ直せば箱へ、という**種類ごと変わる**のでまとめて入れ替える。
+ *
+ * 🔴 **`entry.radius` も一緒に更新する。** 停止コマンドの届く範囲はこちらで決まるので、
+ * 片方だけ直すと「鳴らす範囲は新しいのに、止める範囲は古い」というちぐはぐが残る。
+ *
+ * ⚠ **狭くなって範囲から外れた人の音は止めない。** `/playsound` は撃ったら最後まで
+ * 鳴るので、ここで止めると「エリア標を 1 個動かしただけで曲が切れる」になる。
+ * 新しくなるのは**「次に誰へ撃つか」と「停止をどこまで届かせるか」まで**。
+ * 消音標（`silenceInsideMuteBox`）が止めるのは、あちらが明示的に黙らせる装置だから。
+ *
+ * `entry.area`（距離減衰なしで鳴らすか）は触らない。すでに撃った音の鳴り方は変えられず、
+ * 覚えているイベント名もそちらで選んでいるので、途中で書き換えると記録だけが実際とずれる。
+ */
+function refreshRange(dimension, location, entry) {
+  const range = resolveRange(dimension, location);
+  entry.range = range;
+  entry.radius = range.radius;
+}
+
 function squaredDistance(from, to) {
   // 位置が取れない環境では全部同じ扱いにして、並び順のまま最初の音源を選ばせる。
   if (!from || typeof from.x !== "number") return Number.POSITIVE_INFINITY;
@@ -735,9 +881,12 @@ function squaredDistance(from, to) {
  * ⚠ 選び直すのは曲の切れ目だけ。鳴っている最中にスピーカー間を歩いても
  * 鳴る場所は変わらない（狙い直すには鳴らし直すしかなく、曲が頭に戻ってしまう）。
  *
+ * `muteBox` が渡っていれば、その箱の中に居る人は**最初から対象に入れない**
+ * （鳴らしてから止めると、その人にだけ頭の一瞬が聞こえてしまう）。
+ *
  * @returns {Map|undefined} `getPlayers` が使えない環境では undefined（一括再生へ倒す）
  */
-function collectTargets(dimension, sources, range) {
+function collectTargets(dimension, sources, range, muteBox) {
   const nearest = new Map();
 
   const consider = (player, source) => {
@@ -761,7 +910,7 @@ function collectTargets(dimension, sources, range) {
     } catch (err) {
       return undefined;
     }
-    return nearest;
+    return dropMuted(nearest, muteBox);
   }
 
   // 箱と全体は「範囲に居るか」を先に決めてから、一番近い音源を割り当てる。
@@ -788,7 +937,7 @@ function collectTargets(dimension, sources, range) {
     }
     if (best) nearest.set(player, best);
   }
-  return nearest;
+  return dropMuted(nearest, muteBox);
 }
 
 /**
@@ -1136,8 +1285,14 @@ function startJukebox(dimension, location, song, playlist, options = {}) {
     range,
     area,
     sources,
-    // 連続再生の対象（メモリ上のみ。ワールド再読み込みで単曲に戻る）。
+    // 連続再生の対象。**ふつうはここを見ない**（カテゴリは曲が自分で知っている）。
+    // 消さずに残してあるのは、カタログが差し込まれていない／カテゴリが消えたときの
+    // 倒し先として。呼び出し側が明示的に渡した曲一覧のほうを尊重する。
     playlist: playlist || (previous ? previous.playlist : undefined),
+    // 消音標の箱（無ければ undefined）。見張りが毎回引き直す。
+    muteBox: resolveMuteBox(dimension, location),
+    // 途中で箱に入って黙らせた人。**この曲のあいだは戻さない**（出ても鳴り直さない）。
+    muted: new Set(),
     // 誰に何のイベント名で鳴らしたか。人ごとに音量段階が違いうるので名前も控える。
     listeners: new Map(),
     startedAtMs: wallClockMs(),
@@ -1147,8 +1302,11 @@ function startJukebox(dimension, location, song, playlist, options = {}) {
   // 人ごとに撃つ（音量の倍率と、一番近いスピーカーを効かせるため）。
   // `getPlayers` が使えない環境では従来どおり一括で撃つ。その場合はスピーカーと
   // 人ごとの音量が効かないが、鳴らないよりはよい。
-  const targets = collectTargets(dimension, sources, range);
-  if (targets === undefined || targets.size === 0) {
+  const targets = collectTargets(dimension, sources, range, entry.muteBox);
+  // 消音標を繋いだ台では、人が引けている限り一括で撃つ経路へ落ちない。
+  // 落ちると `@a[r=...]` になり、**箱の中の人にも鳴ってしまう**（全員が箱の中なら
+  // 対象は 0 人になるが、それは「誰も居ない」ではなく「全員黙らせたい」）。
+  if (targets === undefined || (targets.size === 0 && !entry.muteBox)) {
     // 誰も見つからなかったときも一括で撃つ。そこに誰も居なければ当たらないので
     // 無害だが、`getPlayers` が人を取りこぼす版でも鳴るようにしておく保険になる。
     //
@@ -1168,7 +1326,7 @@ function startJukebox(dimension, location, song, playlist, options = {}) {
   }
 
   active.set(key, entry);
-  collectListeners(dimension, sources, range, entry.listeners, entry.soundEvent);
+  collectListeners(dimension, entry);
   updateLabel(dimension, location, song);
 
   // 鳴っているあいだは短い間隔で見張る。役目は 3 つ:
@@ -1259,9 +1417,13 @@ function scheduleWatch(dimension, location, song, key, entry) {
       return;
     }
 
+    // 鳴る範囲も毎回引き直す（エリア標・拡声器を壊されても古い箱が残らないように）。
+    refreshRange(dimension, location, entry);
     dropRemovedSpeakers(dimension, location, entry);
+    // 鳴っている最中に消音標の箱へ入った人を黙らせる（箱も毎回引き直す）。
+    silenceInsideMuteBox(dimension, location, entry);
     // 鳴っているあいだ範囲内にいた人を覚えておく（停止を確実に届けるため）。
-    collectListeners(dimension, entry.sources, entry.range, entry.listeners, entry.soundEvent);
+    collectListeners(dimension, entry);
     spawnNoteParticles(dimension, location, entry);
     updateProgress(entry, song);
 
@@ -1412,8 +1574,9 @@ function advanceAfterSong(dimension, location, key, entry, song, options = {}) {
   // （「カテゴリを順番に」を選んでいるのに同じ曲を繰り返しても意味がない）。
   const playlistMode = getPlaylistMode(dimension.id, location);
   // 曲順は**曲の切れ目で読み直す**。鳴らしている最中に組み替えても、
-  // 次の曲からちゃんと反映される。
-  const upcoming = playlistFor(dimension.id, location, playlistMode, entry.playlist);
+  // 次の曲からちゃんと反映される。カテゴリ順・ランダムの対象は今かかっている曲の
+  // カテゴリなので、曲そのものを渡す（覚えておく必要が無い）。
+  const upcoming = playlistFor(dimension.id, location, playlistMode, entry.playlist, song);
   const next = pickNextSong(upcoming, entry.songId, playlistMode);
   if (next) return startNextSong(dimension, location, key, entry, next, upcoming, skipIntroFor(next));
 
@@ -1541,7 +1704,24 @@ export function requestJukeboxPlay(block, song, player, playlist) {
   // 停止に使う名前は「実際に鳴らしたイベント」でなければならない。
   // 音量段階を使っていると素の名前とは別物になる（例 bgmjb.s1.v50）。
   setJukeboxLastSong(dimension.id, location, song.id, lastSoundEventOf(key, song));
+  rememberPlayed(player, song.id);
   return { played: true };
+}
+
+/**
+ * 「最近かけた曲」に控える。
+ *
+ * **人が分かる経路だけ。** 選曲装置やコマンドブロックから鳴った曲は誰の履歴か
+ * 決まらないので、`player` が無ければ何もしない。
+ * 書けなくても再生には関わらないので、失敗は握る（抜けた直後の人など）。
+ */
+function rememberPlayed(player, songId) {
+  if (!player) return;
+  try {
+    pushHistory(player, songId);
+  } catch (err) {
+    // 履歴に書けないだけ。音には関わらない。
+  }
 }
 
 /** いま鳴らしているイベント名（記録が無ければ曲の素の名前）。 */
@@ -1730,6 +1910,7 @@ export function playSolo(player, song) {
         );
 
   setSoloLastSong(player, song.id);
+  rememberPlayed(player, song.id);
   // 頼まれて鳴らしたときだけ数える。ループの掛け直し（`startSoloPlaysound` の見張り）は
   // ここを通らないので、台と同じく「曲が変わった回数」になる。
   try {

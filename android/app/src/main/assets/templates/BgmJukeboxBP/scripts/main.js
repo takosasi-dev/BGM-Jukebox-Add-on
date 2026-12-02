@@ -11,6 +11,8 @@ import {
   BLOCK_AREA_ID,
   BLOCK_BROADCAST_ID,
   BLOCK_JINGLE_ID,
+  BLOCK_SELECTOR_ID,
+  BLOCK_MUTE_ID,
   ITEM_REMOTE_ID,
   ITEM_DISC_ID,
   INTERACT_COOLDOWN_TICKS,
@@ -38,6 +40,16 @@ import {
   JINGLE_TRIGGER_NEAR,
   JINGLE_TRIGGER_REDSTONE,
   JINGLE_TRIGGER_BOTH,
+  DP_SELECTOR_LINK_PREFIX,
+  SELECTOR_BLOCK_KEY_PREFIXES,
+  DP_MUTE_LINK_PREFIX,
+  MUTE_BLOCK_KEY_PREFIXES,
+  SELECTOR_STOP,
+  SELECTOR_NEXT,
+  SELECTOR_TRIGGER_OFF,
+  SELECTOR_TRIGGER_NEAR,
+  SELECTOR_TRIGGER_REDSTONE,
+  SELECTOR_TRIGGER_BOTH,
   blockKey,
   parseBlockKey,
 } from "./constants.js";
@@ -68,6 +80,10 @@ import {
   getJingleRadius,
   getJingleTrigger,
   clearJingleSettings,
+  getSelectorSongId,
+  getSelectorAction,
+  getSelectorTrigger,
+  getSelectorRadius,
 } from "./settings.js";
 import { CATALOG, SOUND_EVENTS } from "./data/catalog_data.js";
 import { buildCatalog } from "./catalog.js";
@@ -79,6 +95,8 @@ import {
   openAreaMenu,
   openBroadcastMenu,
   openJingleMenu,
+  openSelectorMenu,
+  openMuteMenu,
   jukeboxLabel,
 } from "./ui.js";
 import { setRemoteLink, getRemoteLink } from "./remote.js";
@@ -108,6 +126,7 @@ import {
   sweepOrphanedJingleMemory,
   listJukeboxMemory,
   listJingleMemory,
+  listBlockMemory,
   getJukeboxLastSong,
   getBlockLink,
   setBlockLink,
@@ -211,6 +230,24 @@ const LINKED_BLOCKS = [
     prefix: DP_BROADCAST_LINK_PREFIX,
     prefixes: BROADCAST_BLOCK_KEY_PREFIXES,
     openMenu: openBroadcastMenu,
+  },
+  {
+    typeId: BLOCK_MUTE_ID,
+    name: "消音標",
+    prefix: DP_MUTE_LINK_PREFIX,
+    prefixes: MUTE_BLOCK_KEY_PREFIXES,
+    openMenu: openMuteMenu,
+  },
+  {
+    // 選曲装置は繋ぎ先のほかに設定（曲・動作・発火・範囲）も持つが、
+    // **繋ぎ方・壊したときの後始末・掃除はこの 4 つとまったく同じ**なので
+    // 同じ表に載せる。設定のぶんは `SELECTOR_BLOCK_KEY_PREFIXES` に入っていて、
+    // 壊したときも掃除のときもそちらごと消える。
+    typeId: BLOCK_SELECTOR_ID,
+    name: "選曲装置",
+    prefix: DP_SELECTOR_LINK_PREFIX,
+    prefixes: SELECTOR_BLOCK_KEY_PREFIXES,
+    openMenu: openSelectorMenu,
   },
 ];
 
@@ -765,6 +802,9 @@ const sensorState = new Map();
 /** key -> 直前のジングル装置の状態 `{powered, occupied}`。同じ理由で変化だけを見る。 */
 const jingleState = new Map();
 
+/** key -> 直前の選曲装置の状態 `{powered, occupied}`。ジングル装置と同じ持ち方。 */
+const selectorState = new Map();
+
 /**
  * テスト用。巡回が覚えている「直前の状態」を捨てる。
  *
@@ -778,6 +818,7 @@ export function resetPollStateForTesting() {
   redstoneState.clear();
   sensorState.clear();
   jingleState.clear();
+  selectorState.clear();
 }
 
 /**
@@ -957,6 +998,154 @@ export function pollJingles() {
   }
 }
 
+// --- 選曲装置の巡回 -------------------------------------------------------------
+//
+// 見張り方はジングル装置とまったく同じ（立ち上がりだけ・初回は覚えるだけ）。
+// 違うのは鳴らす先で、こちらは**繋ぎ先の台に指示を出す**。
+
+/**
+ * 選曲装置が発火したときに出す指示。
+ *
+ * **動作は既存の関数をそのまま呼ぶ**（`requestJukeboxPlay` / `stopJukebox` /
+ * `skipJukebox`）。ここに書き分けると、連打よけ・後着優先・ロックの扱いが
+ * メニューやリモコンと食い違い、「レバーで鳴らしたときだけ挙動が違う」になる。
+ *
+ * 繋ぎ先が無い・壊れている・曲が今のパックに無いときは**何もしない**。
+ * ただし黙って落とさずコンテンツログへ出す（禁止事項 7-2）。置いた本人には
+ * 見えない場所で止まるので、ログが唯一の手掛かりになる。
+ */
+function runSelector(dimensionId, location) {
+  const where = `選曲装置 (${formatLocation(location)})`;
+
+  const link = parseBlockKey(getBlockLink(DP_SELECTOR_LINK_PREFIX, dimensionId, location));
+  if (!link) {
+    console.warn(`[bgmjb] ${where} はまだ台に繋がっていません。`);
+    return;
+  }
+
+  let targetDimension;
+  try {
+    targetDimension = world.getDimension(link.dimensionId);
+  } catch (err) {
+    console.warn(`[bgmjb] ${where} の繋ぎ先のディメンションが引けません: ${err}`);
+    return;
+  }
+  if (!targetDimension) return;
+
+  let target;
+  try {
+    target = targetDimension.getBlock(link.location);
+  } catch (err) {
+    // チャンクが読み込まれていないだけ。壊れたとは限らないので記録は触らない。
+    console.warn(`[bgmjb] ${where} の繋ぎ先がまだ読み込まれていません。`);
+    return;
+  }
+  if (!target || target.typeId !== BLOCK_ID) {
+    console.warn(`[bgmjb] ${where} の繋ぎ先に台がありません。繋ぎ直してください。`);
+    return;
+  }
+
+  // ロックされた台には指示しない。メニューもディスクもコマンドも断っている以上、
+  // ここだけ通すと「レバー越しなら他人の台を動かせる」抜け道になる。
+  const owner = getJukeboxOwner(link.dimensionId, link.location);
+  if (owner) {
+    console.warn(`[bgmjb] ${where} の繋ぎ先は ${owner.name} がロックしています。`);
+    return;
+  }
+
+  const action = getSelectorAction(dimensionId, location);
+  if (action === SELECTOR_STOP) {
+    stopJukebox(targetDimension, link.location);
+    return;
+  }
+  if (action === SELECTOR_NEXT) {
+    skipJukebox(targetDimension, link.location);
+    return;
+  }
+
+  const songId = getSelectorSongId(dimensionId, location);
+  if (!songId) {
+    console.warn(`[bgmjb] ${where} に曲が選ばれていません。`);
+    return;
+  }
+  const song = catalog.songsById.get(songId);
+  if (!song) {
+    console.warn(`[bgmjb] ${where} の曲は今のパックにありません: ${songId}`);
+    return;
+  }
+  requestJukeboxPlay(target, song);
+}
+
+/**
+ * 発火条件を満たした選曲装置を一巡見る。
+ *
+ * **初回の観測は「覚えるだけ」。** ここを消すと、ワールドを読み込み直した瞬間に
+ * 既にレバーが入っている装置・既に人が立っている装置が一斉に指示を出し、
+ * 誰も触っていないのに部屋中の台が鳴り出す（`pollJingles` とまったく同じ罠）。
+ *
+ * 「人が入ったら」は**入った瞬間だけ**。立ち続けても繰り返さない。
+ */
+export function pollSelectors() {
+  for (const entry of listBlockMemory(SELECTOR_BLOCK_KEY_PREFIXES)) {
+    const { dimensionId, location } = entry;
+    const key = blockKey(dimensionId, location);
+
+    const trigger = getSelectorTrigger(dimensionId, location);
+    if (trigger === SELECTOR_TRIGGER_OFF) {
+      selectorState.delete(key);
+      continue;
+    }
+
+    let dimension;
+    try {
+      dimension = world.getDimension(dimensionId);
+    } catch (err) {
+      continue;
+    }
+    if (!dimension) continue;
+
+    let block;
+    try {
+      block = dimension.getBlock(location);
+    } catch (err) {
+      continue; // チャンク未読み込み。判定できないので状態も触らない
+    }
+    if (!block || block.typeId !== BLOCK_SELECTOR_ID) continue;
+
+    const before = selectorState.get(key) || {};
+    const state = {};
+    let fire = false;
+
+    if (trigger === SELECTOR_TRIGGER_REDSTONE || trigger === SELECTOR_TRIGGER_BOTH) {
+      // 選曲装置にも redstone_consumer は付けていないので、隣接する 6 面から読む
+      // （`redstonePowerAt` の説明を参照）。
+      const powered = redstonePowerAt(dimension, location) > 0;
+      state.powered = powered;
+      if (before.powered === false && powered) fire = true;
+    }
+
+    if (trigger === SELECTOR_TRIGGER_NEAR || trigger === SELECTOR_TRIGGER_BOTH) {
+      const occupied = occupiedInRange(dimension, location, {
+        kind: "sphere",
+        radius: getSelectorRadius(dimensionId, location),
+      });
+      if (occupied === undefined) {
+        // 取れなかっただけ。前回の記録をそのまま持ち越す（「誰も居ない」にすると、
+        // 次に取れたときに「入ってきた」と読んで勝手に指示が飛ぶ）。
+        state.occupied = before.occupied;
+      } else {
+        state.occupied = occupied;
+        if (before.occupied === false && occupied) fire = true;
+      }
+    }
+
+    selectorState.set(key, state);
+    if (!fire) continue; // 初回の観測（before が空）もここで止まる
+
+    runSelector(dimensionId, location);
+  }
+}
+
 system.runInterval(() => {
   // どれかが落ちても、残りは見に行けるように別々に握る。
   try {
@@ -973,6 +1162,11 @@ system.runInterval(() => {
     pollJingles();
   } catch (err) {
     console.warn(`[bgmjb] ジングル装置の確認でエラー: ${err}`);
+  }
+  try {
+    pollSelectors();
+  } catch (err) {
+    console.warn(`[bgmjb] 選曲装置の確認でエラー: ${err}`);
   }
 }, REDSTONE_POLL_TICKS);
 

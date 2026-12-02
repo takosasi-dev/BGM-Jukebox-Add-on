@@ -27,6 +27,27 @@
     },
     "bgmjb_broadcaster": {
       "textures": "textures/blocks/bgmjb_broadcaster"
+    },
+    "bgmjb_selector": {
+      "textures": "textures/blocks/bgmjb_selector"
+    },
+    "bgmjb_selector_front": {
+      "textures": "textures/blocks/bgmjb_selector_front"
+    },
+    "bgmjb_mute": {
+      "textures": "textures/blocks/bgmjb_mute"
+    },
+    "bgmjb_shelf": {
+      "textures": "textures/blocks/bgmjb_shelf"
+    },
+    "bgmjb_shelf_top": {
+      "textures": "textures/blocks/bgmjb_shelf_top"
+    },
+    "bgmjb_amp": {
+      "textures": "textures/blocks/bgmjb_amp"
+    },
+    "bgmjb_mic": {
+      "textures": "textures/blocks/bgmjb_mic"
     }
   }
 }

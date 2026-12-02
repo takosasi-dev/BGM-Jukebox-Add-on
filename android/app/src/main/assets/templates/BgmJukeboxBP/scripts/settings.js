@@ -42,6 +42,19 @@ import {
   JINGLE_RADIUS_DEFAULT,
   JINGLE_MIN_RADIUS,
   JINGLE_MAX_RADIUS,
+  DP_SELECTOR_SONG_PREFIX,
+  DP_SELECTOR_ACTION_PREFIX,
+  DP_SELECTOR_TRIGGER_PREFIX,
+  DP_SELECTOR_RADIUS_PREFIX,
+  SELECTOR_PLAY,
+  SELECTOR_ACTIONS,
+  SELECTOR_TRIGGER_OFF,
+  SELECTOR_TRIGGER_NEAR,
+  SELECTOR_TRIGGER_REDSTONE,
+  SELECTOR_TRIGGER_BOTH,
+  SELECTOR_RADIUS_DEFAULT,
+  SELECTOR_MIN_RADIUS,
+  SELECTOR_MAX_RADIUS,
   MAX_SONG_GAP_SECONDS,
   MAX_PLAYLIST_LENGTH,
   MAX_QUEUE_LENGTH,
@@ -480,6 +493,100 @@ export function copyJukeboxSettings(sourceKey, targetKey) {
     changed++;
   }
   return changed;
+}
+
+// --- 選曲装置 --------------------------------------------------------------------
+//
+// ジングル装置とほぼ同じ持ち方（ブロックごと・既定は何もしない）。違うのは
+// **繋ぎ先の台に指示を出す**ところで、繋ぎ先そのものは memory.js の
+// `getBlockLink` / `setBlockLink` が接頭辞を引数に取る形で共用している。
+
+export function getSelectorSongId(dimensionId, location) {
+  const value = world.getDynamicProperty(DP_SELECTOR_SONG_PREFIX + blockKey(dimensionId, location));
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+export function setSelectorSongId(dimensionId, location, songId) {
+  world.setDynamicProperty(
+    DP_SELECTOR_SONG_PREFIX + blockKey(dimensionId, location),
+    songId || undefined
+  );
+  return songId;
+}
+
+/** 動作（鳴らす / 止める / 次の曲へ）。既定は「鳴らす」。 */
+export function getSelectorAction(dimensionId, location) {
+  const value = world.getDynamicProperty(
+    DP_SELECTOR_ACTION_PREFIX + blockKey(dimensionId, location)
+  );
+  return SELECTOR_ACTIONS.includes(value) ? value : SELECTOR_PLAY;
+}
+
+export function setSelectorAction(dimensionId, location, action) {
+  const next = SELECTOR_ACTIONS.includes(action) ? action : SELECTOR_PLAY;
+  world.setDynamicProperty(
+    DP_SELECTOR_ACTION_PREFIX + blockKey(dimensionId, location),
+    // 既定と同じ値は書かない（記録を無駄に増やさない。他の設定と同じ規則）。
+    next === SELECTOR_PLAY ? undefined : next
+  );
+  return next;
+}
+
+/**
+ * 発火条件。**既定は `off`。** 置いただけのブロックが勝手に鳴り出さないため
+ * （レッドストーン連動・感知・ジングル装置と同じ）。
+ */
+export function getSelectorTrigger(dimensionId, location) {
+  const value = world.getDynamicProperty(
+    DP_SELECTOR_TRIGGER_PREFIX + blockKey(dimensionId, location)
+  );
+  return [
+    SELECTOR_TRIGGER_NEAR,
+    SELECTOR_TRIGGER_REDSTONE,
+    SELECTOR_TRIGGER_BOTH,
+  ].includes(value)
+    ? value
+    : SELECTOR_TRIGGER_OFF;
+}
+
+export function setSelectorTrigger(dimensionId, location, trigger) {
+  const allowed = [
+    SELECTOR_TRIGGER_OFF,
+    SELECTOR_TRIGGER_NEAR,
+    SELECTOR_TRIGGER_REDSTONE,
+    SELECTOR_TRIGGER_BOTH,
+  ];
+  const next = allowed.includes(trigger) ? trigger : SELECTOR_TRIGGER_OFF;
+  world.setDynamicProperty(
+    DP_SELECTOR_TRIGGER_PREFIX + blockKey(dimensionId, location),
+    next === SELECTOR_TRIGGER_OFF ? undefined : next
+  );
+  return next;
+}
+
+export function clampSelectorRadius(value) {
+  const number = Math.round(Number(value));
+  if (!Number.isFinite(number)) return SELECTOR_RADIUS_DEFAULT;
+  return Math.min(SELECTOR_MAX_RADIUS, Math.max(SELECTOR_MIN_RADIUS, number));
+}
+
+export function getSelectorRadius(dimensionId, location) {
+  return clampSelectorRadius(
+    readNumber(
+      world,
+      DP_SELECTOR_RADIUS_PREFIX + blockKey(dimensionId, location),
+      SELECTOR_RADIUS_DEFAULT
+    )
+  );
+}
+
+export function setSelectorRadius(dimensionId, location, radius) {
+  const next = clampSelectorRadius(radius);
+  world.setDynamicProperty(
+    DP_SELECTOR_RADIUS_PREFIX + blockKey(dimensionId, location),
+    next === SELECTOR_RADIUS_DEFAULT ? undefined : next
+  );
+  return next;
 }
 
 // --- ジングル装置 ----------------------------------------------------------------

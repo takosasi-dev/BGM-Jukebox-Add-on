@@ -104,7 +104,7 @@ export const DP_PLAYER_LAST_SONG = "bgmjb:last_song";
  * 仕様書は「1つの動的プロパティに座標→song_idのマップをJSON化」と書いているが、
  * ブロック数に比例して1本の文字列が伸び、書き込みのたびに全体を再シリアライズする
  * 形になるため、ここは「1ブロック1キー」に置き換えている
- * （L:\統合駆動系アドオン で採用済みの方式。ブロック単位の動的プロパティは
+ * （統合駆動系アドオン で採用済みの方式。ブロック単位の動的プロパティは
  *  Bedrock に存在しないという検証結果は共通）。
  */
 export const DP_JUKEBOX_LAST_SONG_PREFIX = "bgmjb:last|";
@@ -439,6 +439,21 @@ export const SONG_GAP_STEP = 1;
 export const PROGRESS_BAR_WIDTH = 10;
 export const LABEL_Y_OFFSET = 1.2;
 
+/**
+ * プレイヤーごとの「最近かけた曲」（新しい順）。
+ *
+ * 「前回の曲」は 1 曲しか覚えないので、行ったり来たりする曲が数曲あると
+ * 毎回カテゴリを辿り直すことになる。お気に入りと同じ持ち方（曲 id だけ・
+ * 無くなった曲は読むときに落とす）で、**登録の操作が要らない**のが違い。
+ */
+export const DP_PLAYER_HISTORY = "bgmjb:hist";
+
+/**
+ * 覚えておく曲数。**少なくてよい。** 多いと「お気に入り」と役割が重なるし、
+ * 一覧が長いと目で探すより検索のほうが速くなる。
+ */
+export const MAX_HISTORY = 5;
+
 /** プレイヤーごとのお気に入り曲（曲 id をカンマで並べたもの）。 */
 export const DP_PLAYER_FAVORITES = "bgmjb:favorites";
 
@@ -473,6 +488,94 @@ export const LOOP_CHECK_INTERVAL_TICKS = 20;
 /** 孤立した動的プロパティを掃除する間隔（5分）と、1回あたりの確認件数の上限。 */
 export const SWEEP_INTERVAL_TICKS = 6000;
 export const SWEEP_BUDGET = 64;
+
+// --- 選曲装置・消音標・飾り（2026-09-30） ------------------------------------------
+
+/**
+ * 選曲装置。**信号や人の出入りで、繋ぎ先の台に「この曲を鳴らす」と指示する。**
+ *
+ * レッドストーン連動は今まで「前回の曲を鳴らす」しかできず、**曲を指定できなかった**。
+ * レバーを並べて選曲盤を作る、部屋ごとに違う曲を割り当てる、といったことが
+ * 台の設定だけでは組めない（台 1 つにつき 1 つの設定しか持てないため）。
+ *
+ * ジングル装置と似ているが役割が逆で、あちらは**BGM を止めずに上へ重ねる**もの、
+ * こちらは**BGM そのものを差し替える**もの。だから別のブロックにしてある。
+ */
+export const BLOCK_SELECTOR_ID = "bgmjb:bgm_selector";
+
+/**
+ * 消音標。**2 個以上を台に繋ぐと、その 2 点を囲む直方体の中にいる人には鳴らさない。**
+ *
+ * エリア標の補集合。全体放送や広い範囲で鳴らしているとき、「この部屋だけ静かに」が
+ * 作れなかった（範囲を狭めると他の場所にも届かなくなる）。
+ *
+ * ⚠ **箱に入った人の音は止まるが、出ても鳴り直さない。** `/playsound` は途中から
+ * 鳴らせないので、鳴らし直すとその人の曲だけ頭に戻る。次の曲の切れ目で戻る。
+ * スピーカーを壊したときと同じ割り切り（2026-09-21 の修正を参照）。
+ */
+export const BLOCK_MUTE_ID = "bgmjb:bgm_mute";
+
+/**
+ * 飾りだけのブロック 3 種。**記録も設定も持たない**ので、掃除の一覧にも入らない。
+ * 音楽室を作るための置き物で、機能は一切無い（依頼者の希望で入れた）。
+ */
+export const BLOCK_SHELF_ID = "bgmjb:bgm_shelf";
+export const BLOCK_AMP_ID = "bgmjb:bgm_amp";
+export const BLOCK_MIC_ID = "bgmjb:bgm_mic";
+
+/** 選曲装置の繋ぎ先（blockKey 文字列）。持ち主は選曲装置の側。 */
+export const DP_SELECTOR_LINK_PREFIX = "bgmjb:sel|";
+
+/** 選曲装置が鳴らす曲・動作・発火条件・範囲。 */
+export const DP_SELECTOR_SONG_PREFIX = "bgmjb:ssng|";
+export const DP_SELECTOR_ACTION_PREFIX = "bgmjb:sact|";
+export const DP_SELECTOR_TRIGGER_PREFIX = "bgmjb:strg|";
+export const DP_SELECTOR_RADIUS_PREFIX = "bgmjb:srad|";
+
+/**
+ * 選曲装置の座標をキーに持つ接頭辞の一覧。
+ * **他の種類と混ぜてはいけない**（掃除が「この座標にその種類のブロックがあるか」で
+ * 判定するので、混ぜるとある種類の掃除が別の種類の記録を消す）。
+ */
+export const SELECTOR_BLOCK_KEY_PREFIXES = [
+  DP_SELECTOR_LINK_PREFIX,
+  DP_SELECTOR_SONG_PREFIX,
+  DP_SELECTOR_ACTION_PREFIX,
+  DP_SELECTOR_TRIGGER_PREFIX,
+  DP_SELECTOR_RADIUS_PREFIX,
+];
+
+/** 消音標の繋ぎ先。エリア標とまったく同じ持ち方（こちらも別の一覧）。 */
+export const DP_MUTE_LINK_PREFIX = "bgmjb:mute|";
+export const MUTE_BLOCK_KEY_PREFIXES = [DP_MUTE_LINK_PREFIX];
+
+/**
+ * 選曲装置の動作。
+ * `play` … 指定した曲を鳴らす（既定）
+ * `stop` … 止める
+ * `next` … 次の曲へ（スキップと同じ経路）
+ */
+export const SELECTOR_PLAY = "play";
+export const SELECTOR_STOP = "stop";
+export const SELECTOR_NEXT = "next";
+export const SELECTOR_ACTIONS = [SELECTOR_PLAY, SELECTOR_STOP, SELECTOR_NEXT];
+
+/**
+ * 発火条件。**ジングル装置とまったく同じ値を使う**（`off` / `near` / `redstone` / `both`）。
+ * 同じ問いに別の言葉を当てると、片方だけ直したときに食い違う。
+ */
+export const SELECTOR_TRIGGER_OFF = JINGLE_TRIGGER_OFF;
+export const SELECTOR_TRIGGER_NEAR = JINGLE_TRIGGER_NEAR;
+export const SELECTOR_TRIGGER_REDSTONE = JINGLE_TRIGGER_REDSTONE;
+export const SELECTOR_TRIGGER_BOTH = JINGLE_TRIGGER_BOTH;
+
+/**
+ * 人が近づいたと見なす距離。**既定は置いただけで鳴り出さない `off`** なので、
+ * この値が効くのは条件を変えたときだけ。ジングル装置と同じ幅にしてある。
+ */
+export const SELECTOR_RADIUS_DEFAULT = 4;
+export const SELECTOR_MIN_RADIUS = 1;
+export const SELECTOR_MAX_RADIUS = 32;
 
 // --- 台の設定を別の台へ写す ------------------------------------------------------
 

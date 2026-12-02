@@ -37,8 +37,19 @@ import {
   SONG_GAP_STEP,
   JINGLE_MIN_RADIUS,
   JINGLE_MAX_RADIUS,
+  SELECTOR_PLAY,
+  SELECTOR_STOP,
+  SELECTOR_NEXT,
+  SELECTOR_TRIGGER_OFF,
+  SELECTOR_TRIGGER_NEAR,
+  SELECTOR_TRIGGER_REDSTONE,
+  SELECTOR_TRIGGER_BOTH,
+  SELECTOR_MIN_RADIUS,
+  SELECTOR_MAX_RADIUS,
   DP_AREA_LINK_PREFIX,
   DP_BROADCAST_LINK_PREFIX,
+  DP_SELECTOR_LINK_PREFIX,
+  DP_MUTE_LINK_PREFIX,
   MAX_ACTIVE_LIST,
   COPYABLE_JUKEBOX_PREFIXES,
   blockKey,
@@ -132,6 +143,14 @@ import {
   setJingleTrigger,
   jingleTriggerLabel,
   JINGLE_TRIGGER_CHOICES,
+  getSelectorSongId,
+  setSelectorSongId,
+  getSelectorAction,
+  setSelectorAction,
+  getSelectorTrigger,
+  setSelectorTrigger,
+  getSelectorRadius,
+  setSelectorRadius,
   getLyricsEnabled,
   setLyricsEnabled,
   getCopySource,
@@ -149,6 +168,7 @@ import {
 } from "./remote.js";
 import {
   getFavoriteSongIds,
+  getHistorySongIds,
   isFavorite,
   toggleFavorite,
   removeFavorite,
@@ -163,6 +183,8 @@ const SPEAKER_TITLE = "BGMスピーカー";
 const AREA_TITLE = "BGMエリア標";
 const BROADCAST_TITLE = "BGM拡声器";
 const JINGLE_TITLE = "BGMジングル装置";
+const SELECTOR_TITLE = "BGM選曲装置";
+const MUTE_TITLE = "BGM消音標";
 
 /**
  * 曲の検索を出し始める曲数と、結果の上限。
@@ -1450,30 +1472,54 @@ async function askSongGap(player, current) {
 }
 
 /** ジングル装置の鳴る範囲（ブロック）。作法は `askRadius` と同じ。 */
-async function askJingleRadius(player, current) {
-  const description =
-    "このジングル装置が聞こえる範囲\n" +
-    "§7「人が入ったら」で発火する範囲でもあります（鳴る範囲と揃えています）。";
+/**
+ * 単体で置くブロック（ジングル装置・選曲装置）の範囲を聞く。
+ *
+ * つまみが使えない版のためのボタン一覧への退避も同じ形で要る。題と説明だけを
+ * 差し替えて共用する（別々に書くと、片方だけ直したときに食い違う）。
+ */
+async function askBlockRadius(player, title, description, { min, max, current }) {
   const viaSlider = await askNumberWithSlider(
     player,
-    `${JINGLE_TITLE}: 鳴る範囲`,
+    `${title}: 鳴る範囲`,
     `${description}\n範囲 (ブロック)`,
-    { min: JINGLE_MIN_RADIUS, max: JINGLE_MAX_RADIUS, step: 1, value: current }
+    { min, max, step: 1, value: current }
   );
   if (viaSlider.supported) return viaSlider.value;
 
-  const choices = [1, 2, 4, 8, 16, JINGLE_MAX_RADIUS].map((value) => ({
+  const choices = [1, 2, 4, 8, 16, max].map((value) => ({
     id: "radius",
     value,
     label: `${value} ブロック${value === current ? "  §7(現在)" : ""}`,
   }));
   choices.push({ id: "back", label: "戻る" });
   const picked = await showButtons(player, {
-    title: JINGLE_TITLE,
+    title,
     body: description,
     buttons: choices,
   });
   return picked && picked.id === "radius" ? picked.value : undefined;
+}
+
+async function askJingleRadius(player, current) {
+  return askBlockRadius(
+    player,
+    JINGLE_TITLE,
+    "このジングル装置が聞こえる範囲\n" +
+      "§7「人が入ったら」で発火する範囲でもあります（鳴る範囲と揃えています）。",
+    { min: JINGLE_MIN_RADIUS, max: JINGLE_MAX_RADIUS, current }
+  );
+}
+
+/** 選曲装置が人を見る範囲。音は繋ぎ先の台から鳴るので「聞こえる範囲」ではない。 */
+async function askSelectorRadius(player, current) {
+  return askBlockRadius(
+    player,
+    SELECTOR_TITLE,
+    "この選曲装置が人を見る範囲\n" +
+      "§7発火を「人が入ったら」にしたときだけ効きます。",
+    { min: SELECTOR_MIN_RADIUS, max: SELECTOR_MAX_RADIUS, current }
+  );
 }
 
 /**
@@ -3091,6 +3137,33 @@ export async function openSpeakerMenu(player, dimension, location, catalog) {
  * 「今どこに繋がっているか」の確認と解除だけ。3 種類で導線が違うと、
  * どれがどの繋ぎ方だったかを覚えていられない。
  */
+/**
+ * 繋ぎ先の行。**エリア標・拡声器・消音標・選曲装置で同じ文面を使う。**
+ *
+ * 「遠くて読み込まれていない」と「壊された」は原因も対処も違うので、
+ * リモコンと同じ言い分け（`resolveLinkedJukebox`）をそのまま出す。
+ *
+ * @returns {{link: object|undefined, body: string}}
+ */
+function linkedTargetBody(key) {
+  const link = parseBlockKey(key);
+  if (!link) {
+    // 記録は残っているのに読めない。解除の道だけは残す（でないと外す手段が無くなる）。
+    return {
+      link: undefined,
+      body: "繋ぎ先: §c記録が読めません\n§7一度リンクを解除してから繋ぎ直してください。",
+    };
+  }
+  const target = resolveLinkedJukebox(link);
+  return {
+    link,
+    body:
+      `繋ぎ先: §f${jukeboxLabel(link.dimensionId, link.location)}\n` +
+      `§7${formatLinkLabel(link.dimensionId, link.location)}` +
+      (target.block ? "" : `\n§c${target.error}`),
+  };
+}
+
 async function openLinkedBlockMenu(player, dimension, location, spec) {
   const key = getBlockLink(spec.prefix, dimension.id, location);
 
@@ -3107,19 +3180,9 @@ async function openLinkedBlockMenu(player, dimension, location, spec) {
     return;
   }
 
-  const link = parseBlockKey(key);
-  let body;
-  if (!link) {
-    // 記録は残っているのに読めない。解除の道だけは残す（でないと外す手段が無くなる）。
-    body = "繋ぎ先: §c記録が読めません\n§7一度リンクを解除してから繋ぎ直してください。";
-  } else {
-    const target = resolveLinkedJukebox(link);
-    body =
-      `繋ぎ先: §f${jukeboxLabel(link.dimensionId, link.location)}\n` +
-      `§7${formatLinkLabel(link.dimensionId, link.location)}` +
-      (target.block ? "" : `\n§c${target.error}`) +
-      (spec.describe ? `\n${spec.describe(key)}` : "");
-  }
+  const described = linkedTargetBody(key);
+  const link = described.link;
+  const body = link && spec.describe ? `${described.body}\n${spec.describe(key)}` : described.body;
 
   const chosen = await showButtons(player, {
     title: spec.title,
@@ -3181,6 +3244,187 @@ export async function openBroadcastMenu(player, dimension, location, catalog) {
       "§7この台はディメンションを問わず全員に鳴ります。\n" +
       "§7エリア標も繋いである場合は拡声器が勝ちます。",
   });
+}
+
+/**
+ * 消音標。エリア標の補集合で、**繋ぎ方も画面もエリア標とまったく同じ**。
+ *
+ * ここは「繋いで、外せて、数が分かる」までを持つ。実際に黙らせるのは再生側
+ * （`playback.js`）で、2 個以上ないと直方体にならないのもエリア標と同じ理由。
+ */
+export async function openMuteMenu(player, dimension, location, catalog) {
+  await openLinkedBlockMenu(player, dimension, location, {
+    title: MUTE_TITLE,
+    noun: "消音標",
+    prefix: DP_MUTE_LINK_PREFIX,
+    hint: "2 個以上を同じ台に繋ぐと、その全部を囲む直方体の中にいる人には鳴りません。",
+    describe: (key) => {
+      let count;
+      try {
+        count = listLinkedTo(DP_MUTE_LINK_PREFIX, key).length;
+      } catch (err) {
+        // 記録を舐められないだけ。数が出ないことより、画面が開かないほうが困る。
+        return "§7この台に繋がっている消音標の数を数えられませんでした。";
+      }
+      return count >= 2
+        ? `§aこの台には ${count} 個の消音標が繋がっています。\n` +
+            "§7その全部を囲む直方体の中にいる人には鳴りません。"
+        : `§eこの台に繋がっている消音標は ${count} 個です。\n` +
+            "§7もう 1 個以上繋ぐまでは、どこも静かになりません。";
+    },
+  });
+}
+
+// --- 選曲装置 -------------------------------------------------------------------
+
+/** 動作の名前。**記号は使わない**（実機のフォントに無い文字は □ になる）。 */
+export function selectorActionLabel(action) {
+  if (action === SELECTOR_STOP) return "止める";
+  if (action === SELECTOR_NEXT) return "次の曲へ";
+  return "曲を鳴らす";
+}
+
+const SELECTOR_ACTION_CHOICES = [
+  { value: SELECTOR_PLAY, label: "曲を鳴らす" },
+  { value: SELECTOR_STOP, label: "止める" },
+  { value: SELECTOR_NEXT, label: "次の曲へ" },
+];
+
+/**
+ * 発火条件の名前。**値はジングル装置と同じだが言葉は別**にしてある —
+ * あちらの「鳴らさない」は、動作が「止める」の選曲装置では意味が通らない。
+ */
+export function selectorTriggerLabel(trigger) {
+  if (trigger === SELECTOR_TRIGGER_NEAR) return "人が入ったら";
+  if (trigger === SELECTOR_TRIGGER_REDSTONE) return "信号が入ったら";
+  if (trigger === SELECTOR_TRIGGER_BOTH) return "人か信号が入ったら";
+  return "何もしない";
+}
+
+const SELECTOR_TRIGGER_CHOICES = [
+  { value: SELECTOR_TRIGGER_OFF, label: "何もしない" },
+  { value: SELECTOR_TRIGGER_NEAR, label: "人が入ったら" },
+  { value: SELECTOR_TRIGGER_REDSTONE, label: "信号が入ったら" },
+  { value: SELECTOR_TRIGGER_BOTH, label: "人か信号が入ったら" },
+];
+
+/**
+ * 選曲装置を素手で右クリックしたときの画面。
+ *
+ * 繋ぎ方はスピーカーたちと同じ（リモコンで右クリック）。違うのは、ここが
+ * **繋ぎ先へ出す指示**（曲・動作・発火・範囲）まで持つところ。
+ *
+ * ジングル装置の画面と作りを揃えてある（曲を選ぶ導線・閉じ方・戻り方）。
+ * 並べる順は「何を・どうする・いつ」で、繋ぎ先は本文に出す。
+ */
+export async function openSelectorMenu(player, dimension, location, catalog) {
+  const key = getBlockLink(DP_SELECTOR_LINK_PREFIX, dimension.id, location);
+  const songId = getSelectorSongId(dimension.id, location);
+  const song = resolveSong(catalog, songId);
+  const action = getSelectorAction(dimension.id, location);
+  const trigger = getSelectorTrigger(dimension.id, location);
+  const radius = getSelectorRadius(dimension.id, location);
+
+  // 「まだ決めていない」と「決めたが曲が消えた」は別物（ジングル装置と同じ言い分け）。
+  let songValue;
+  if (!songId) songValue = "§7未設定";
+  else if (!song) songValue = "§7(この曲は見つかりません)";
+  else songValue = song.displayName;
+
+  const head = key
+    ? linkedTargetBody(key).body
+    : "繋ぎ先: §c未設定\n" +
+      "§7リモコンを持ってこの選曲装置を右クリックすると、" +
+      "リモコンが操作している台に繋がります。";
+
+  const buttons = [
+    { id: "song", label: `曲: ${songValue}` },
+    { id: "action", label: `動作: ${selectorActionLabel(action)}` },
+    { id: "trigger", label: `発火: ${selectorTriggerLabel(trigger)}` },
+    { id: "radius", label: `人を見る範囲: ${radius} ブロック` },
+  ];
+  if (songId) buttons.push({ id: "clear", label: "§c曲の割り当てを消す" });
+  if (key) buttons.push({ id: "unlink", label: "§c リンクを解除" });
+  buttons.push({ id: "back", label: "閉じる" });
+
+  const chosen = await showButtons(player, {
+    title: SELECTOR_TITLE,
+    body:
+      `${head}\n` +
+      "§7発火すると、繋ぎ先の台にここで決めた指示を出します。\n" +
+      "§7繋ぎ先と発火の両方を決めるまでは何も起きません。",
+    buttons,
+  });
+  if (!chosen || chosen.id === "back") return;
+
+  const reopen = () => openSelectorMenu(player, dimension, location, catalog);
+
+  if (chosen.id === "unlink") {
+    setBlockLink(DP_SELECTOR_LINK_PREFIX, dimension.id, location, undefined);
+    player.sendMessage("§7選曲装置のリンクを解除しました。");
+    await reopen();
+    return;
+  }
+
+  if (chosen.id === "clear") {
+    setSelectorSongId(dimension.id, location, undefined);
+    player.sendMessage("§7選曲装置の曲を消しました。");
+    await reopen();
+    return;
+  }
+
+  if (chosen.id === "song") {
+    // 「戻る」で抜けた場合は pickSongForPlaylist 側が reopen を呼ぶ。
+    const picked = await pickSongForPlaylist(player, catalog, reopen);
+    if (!picked) return;
+    setSelectorSongId(dimension.id, location, picked.id);
+    player.sendMessage(`§a選曲装置に「${picked.displayName}」を割り当てました。`);
+    await reopen();
+    return;
+  }
+
+  if (chosen.id === "action") {
+    const next = await askChoice(
+      player,
+      "動作\n" +
+        "§7「曲を鳴らす」は、ここで選んだ曲を繋ぎ先の台で鳴らします。\n" +
+        "§7「止める」と「次の曲へ」は曲を選ばなくても使えます。",
+      SELECTOR_ACTION_CHOICES,
+      action
+    );
+    if (next !== undefined) {
+      setSelectorAction(dimension.id, location, next);
+      player.sendMessage(`§a選曲装置の動作を「${selectorActionLabel(next)}」にしました。`);
+    }
+    await reopen();
+    return;
+  }
+
+  if (chosen.id === "radius") {
+    const value = await askSelectorRadius(player, radius);
+    if (value !== undefined) {
+      const next = setSelectorRadius(dimension.id, location, value);
+      player.sendMessage(`§a選曲装置が人を見る範囲を ${next} ブロックにしました。`);
+      previewRadius(dimension, location, next);
+    }
+    await reopen();
+    return;
+  }
+
+  const next = await askChoice(
+    player,
+    "発火\n" +
+      "§7「人が入ったら」は、見る範囲に誰かが入った瞬間に 1 回だけです" +
+      "（居続けても繰り返しません）。\n" +
+      "§7「信号が入ったら」はレッドストーンの信号が入った瞬間です。",
+    SELECTOR_TRIGGER_CHOICES,
+    trigger
+  );
+  if (next !== undefined) {
+    setSelectorTrigger(dimension.id, location, next);
+    player.sendMessage(`§a選曲装置の発火を「${selectorTriggerLabel(next)}」にしました。`);
+  }
+  await reopen();
 }
 
 // --- ジングル装置 -----------------------------------------------------------------
@@ -3344,6 +3588,37 @@ async function openSearchMenu(player, dimension, location, catalog, mode, openRo
 }
 
 /**
+ * 最近かけた曲から選ぶ。新しい順。お気に入りと同じ作りで、違いは
+ * 「外す」が無いこと（勝手に溜まるものを手で消させても、次に鳴らせば戻る）。
+ * 連続再生の対象はお気に入りと同じ理由で渡さない。
+ */
+async function openHistoryMenu(player, dimension, location, catalog, mode, openRoot) {
+  // パックを作り直して消えた曲は落とす。そのまま鳴らすと未定義のサウンドイベントになる。
+  const ids = getHistorySongIds(player);
+  const songs = resolveFavorites(catalog, ids);
+
+  if (songs.length === 0) {
+    player.sendMessage("§7最近かけた曲はまだありません。");
+    if (openRoot) await openRoot();
+    return;
+  }
+
+  const buttons = songs.map((song) => ({ id: "song", song, label: song.displayName }));
+  buttons.push({ id: "back", label: "戻る" });
+
+  const chosen = await showButtons(player, {
+    body: `最近かけた曲（新しい順・${songs.length} 曲）`,
+    buttons,
+  });
+  if (!chosen) return;
+  if (chosen.id === "back") {
+    if (openRoot) await openRoot();
+    return;
+  }
+  chooseSong(player, dimension, location, mode, chosen.song);
+}
+
+/**
  * お気に入りから選ぶ。カテゴリを跨いだ横断的な一覧なので、鳴り終わったあとの
  * 連続再生の対象は渡さない（「お気に入り全部」を連続再生させると意図が読めない —
  * カテゴリ順・プレイリストのどちらとも違う第三の並びになってしまう）。
@@ -3417,6 +3692,10 @@ async function openCategoryMenu(player, dimension, location, catalog, mode, open
   if (getFavoriteSongIds(player).length > 0) {
     buttons.unshift({ id: "favorites", label: "お気に入りから選ぶ" });
   }
+  // 1 曲でも履歴があるときだけ、先頭に出す。
+  if (getHistorySongIds(player).length > 0) {
+    buttons.unshift({ id: "history", label: "最近かけた曲" });
+  }
   buttons.push({ id: "back", label: "戻る" });
 
   const modeLabel = mode === MODE_SOLO ? "個人BGM" : "ジュークボックス";
@@ -3435,6 +3714,10 @@ async function openCategoryMenu(player, dimension, location, catalog, mode, open
   }
   if (chosen.id === "favorites") {
     await openFavoritesMenu(player, dimension, location, catalog, mode, openRoot);
+    return;
+  }
+  if (chosen.id === "history") {
+    await openHistoryMenu(player, dimension, location, catalog, mode, openRoot);
     return;
   }
   await openSongMenu(player, dimension, location, catalog, mode, chosen.category, openRoot);

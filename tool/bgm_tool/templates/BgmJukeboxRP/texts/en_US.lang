@@ -1,4 +1,4 @@
-pack.name=BGM Jukebox RP v1.0.0
+pack.name=BGM Jukebox RP v1.0.1
 pack.description=Model, texture and audio for the BGM Jukebox block.
 tile.bgmjb:bgm_jukebox.name=BGM Jukebox
 tile.bgmjb:bgm_speaker.name=BGM Speaker
@@ -7,4 +7,9 @@ item.bgmjb:bgm_disc.name=BGM Disc
 tile.bgmjb:bgm_area.name=BGM Area Marker
 tile.bgmjb:bgm_jingle.name=BGM Jingle Emitter
 tile.bgmjb:bgm_broadcaster.name=BGM Broadcaster
+tile.bgmjb:bgm_selector.name=BGM Selector
+tile.bgmjb:bgm_mute.name=BGM Mute Marker
+tile.bgmjb:bgm_shelf.name=BGM Record Shelf
+tile.bgmjb:bgm_amp.name=BGM Amplifier
+tile.bgmjb:bgm_mic.name=BGM Microphone Stand
 entity.bgmjb:bgm_label.name=BGM Song Label

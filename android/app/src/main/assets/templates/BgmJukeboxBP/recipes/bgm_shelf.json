@@ -1,0 +1,27 @@
+{
+  "format_version": "1.20.10",
+  "minecraft:recipe_shaped": {
+    "description": {
+      "identifier": "bgmjb:bgm_shelf"
+    },
+    "tags": ["crafting_table"],
+    "pattern": ["PPP", "PBP", "PPP"],
+    "key": {
+      "P": {
+        "tag": "minecraft:planks"
+      },
+      "B": {
+        "item": "minecraft:bookshelf"
+      }
+    },
+    "unlock": [
+      {
+        "item": "minecraft:bookshelf"
+      }
+    ],
+    "result": {
+      "item": "bgmjb:bgm_shelf",
+      "count": 1
+    }
+  }
+}

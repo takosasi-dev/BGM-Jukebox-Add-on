@@ -19,5 +19,39 @@
   "bgmjb:bgm_broadcaster": {
     "sound": "metal",
     "textures": "bgmjb_broadcaster"
+  },
+  "bgmjb:bgm_selector": {
+    "sound": "metal",
+    "textures": {
+      "up": "bgmjb_selector",
+      "down": "bgmjb_selector",
+      "north": "bgmjb_selector_front",
+      "south": "bgmjb_selector",
+      "east": "bgmjb_selector",
+      "west": "bgmjb_selector"
+    }
+  },
+  "bgmjb:bgm_mute": {
+    "sound": "wood",
+    "textures": "bgmjb_mute"
+  },
+  "bgmjb:bgm_shelf": {
+    "sound": "wood",
+    "textures": {
+      "up": "bgmjb_shelf_top",
+      "down": "bgmjb_shelf_top",
+      "north": "bgmjb_shelf",
+      "south": "bgmjb_shelf",
+      "east": "bgmjb_shelf",
+      "west": "bgmjb_shelf"
+    }
+  },
+  "bgmjb:bgm_amp": {
+    "sound": "wood",
+    "textures": "bgmjb_amp"
+  },
+  "bgmjb:bgm_mic": {
+    "sound": "metal",
+    "textures": "bgmjb_mic"
   }
 }

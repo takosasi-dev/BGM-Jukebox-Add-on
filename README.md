@@ -15,7 +15,7 @@ Part 2 = `bgm_addon_generator_tool_prompt.md` と同じ内容）。
 - アイテム 2 種 `bgmjb:bgm_remote`（リモコン）・`bgmjb:bgm_disc`（BGMディスク）
 - エンティティ 1 種 `bgmjb:bgm_label`（曲名表示。見た目は無く名札だけ）
 - format_version / min_engine_version = **1.26.20**、`@minecraft/server` **2.0.0**
-  （`L:\レッドストーン拡張アドオン`・`L:\統合駆動系アドオン` と同じ基準）
+  （`レッドストーン拡張アドオン`・`統合駆動系アドオン` と同じ基準）
 
 ---
 
@@ -2177,7 +2177,7 @@ JIS ではないので、**日本語（かな・漢字）と ASCII 以外は使�
 
 | 箇所 | 仕様書 | 実装 | 理由 |
 |---|---|---|---|
-| 本体 5.2 / 5.3、Q-1 | ブロック単位の dynamic property を要検証 | ワールド動的プロパティ 1 ブロック 1 キー（`bgmjb:last\|dim\|x\|y\|z`） | **ブロック単位の動的プロパティは Bedrock に存在しない**（`L:\統合駆動系アドオン` で実機確認済み）。Q-1 は検証済みとして確定 |
+| 本体 5.2 / 5.3、Q-1 | ブロック単位の dynamic property を要検証 | ワールド動的プロパティ 1 ブロック 1 キー（`bgmjb:last\|dim\|x\|y\|z`） | **ブロック単位の動的プロパティは Bedrock に存在しない**（`統合駆動系アドオン` で実機確認済み）。Q-1 は検証済みとして確定 |
 | 本体 5.3 | 座標→song_id のマップを 1 本の JSON 文字列に | 1 ブロック 1 キー | 1 本にするとブロック数に比例して文字列が伸び、書き込みのたびに全体を再シリアライズすることになる |
 | 本体 5.1 | `data/bgm_catalog.json` をスクリプトが読む | JSON を正本に保ち、`scripts/data/catalog_data.js` を生成してスクリプトが import | Bedrock のスクリプトは実行時にファイルを読めず、JSON の import も出来ない |
 | 本体 UI 呼び出し | （指定なし） | カスタムコンポーネントではなく `world.beforeEvents.playerInteractWithBlock` | カスタムコンポーネントのハンドラ内は読み取り専用コンテキストで `form.show()` が開かない。world イベントなら、スクリプトが落ちてもブロック定義は読み込まれる |
